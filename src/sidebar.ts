@@ -229,9 +229,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
             command?: string; args?: string[]; env?: Record<string, string>; enabled?: boolean;
             type?: string; url?: string; headers?: Record<string, string>;
           }>;
-          // ALL entries (including enabled:false) are written to .mcp.json so that
-          // credentials are preserved when a server is disabled. syncProjectMcpServers
-          // filters out enabled:false entries before propagating to other provider configs.
+          // Only ENABLED entries land in .mcp.json (Claude/grok read it directly and
+          // ignore enabled:false). saveProjectUserMcp routes disabled ones to the
+          // owner-only .autodev/mcp-disabled.json so their credentials survive.
           // Remote entries (type/url/headers — e.g. SyntheticMem) are carried through
           // verbatim; stdio entries keep command/args/env.
           const allForMcp: Record<string, {

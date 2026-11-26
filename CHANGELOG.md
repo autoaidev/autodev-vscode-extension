@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.378] — 2026-11-26
+
+### Fixed
+- **Disabled MCP servers no longer leak into `.mcp.json`**. This version bundles CLI 1.4.216. When an MCP server is left unchecked (for example Jira), it is no longer written to the workspace `.mcp.json`, so Claude and the other providers no longer load it. Disabled servers and their credentials are kept in the owner-only `.autodev/mcp-disabled.json` and come back when the server is re-enabled. Older `enabled:false` rows already in `.mcp.json` are moved out on the next sync.
+
 ## [1.0.373] — 2026-10-29
 
 ### Added
