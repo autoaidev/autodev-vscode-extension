@@ -161,7 +161,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         }
         case 'selectSession': {
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) break;
+          if (!root) {break;}
           const sid = String(msg.sessionId ?? '').trim();
           if (!sid) {
             clearSessionId(root, this._selectedProvider);
@@ -173,7 +173,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         }
         case 'compactSession': {
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) break;
+          if (!root) {break;}
           const provider = this._selectedProvider;
           const sid = getSessionId(root, provider);
           if (!sid) { vscode.window.showWarningMessage('AutoDev: No active session to compact.'); break; }
@@ -185,7 +185,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         }
         case 'archiveTodo': {
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) break;
+          if (!root) {break;}
           // The archive rewrites TODO.md wholesale. If the loop is mid-task it
           // may be writing an [x] to the same file — two unsynchronized rewrites
           // can drop a task or resurrect a completed one. Block while running.
@@ -210,7 +210,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         }
         case 'renameSession': {
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) break;
+          if (!root) {break;}
           const sid = getSessionId(root, this._selectedProvider);
           if (!sid) { vscode.window.showWarningMessage('AutoDev: No active session to rename.'); break; }
           const name = String(msg.name ?? '').trim();
@@ -248,13 +248,13 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           }> = {};
           let activeCount = 0;
           for (const [name, e] of Object.entries(entries)) {
-            if (!e) continue;
+            if (!e) {continue;}
             if (typeof e.url === 'string' && e.url) {
               allForMcp[name] = { type: e.type ?? 'http', url: e.url, ...(e.headers ? { headers: e.headers } : {}), ...(e.enabled === false ? { enabled: false } : {}) };
             } else {
               allForMcp[name] = { command: e.command, args: e.args, ...(e.env ? { env: e.env } : {}), ...(e.enabled === false ? { enabled: false } : {}) };
             }
-            if (e.enabled !== false) activeCount++;
+            if (e.enabled !== false) {activeCount++;}
           }
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
           if (root) {
@@ -272,9 +272,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         }
         case 'removeMcpEntry': {
           const name = String(msg.name ?? '').trim();
-          if (!name) break;
+          if (!name) {break;}
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (root) removeProjectUserMcp(root, name);
+          if (root) {removeProjectUserMcp(root, name);}
           this._syncAndPushMcp();
           vscode.window.showInformationMessage(`AutoDev: '${name}' removed.`);
           break;
@@ -282,10 +282,10 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         case 'toggleBuiltinMcp': {
           const name = String(msg.name ?? '').trim();
           const enabled = !!msg.enabled;
-          if (!name) break;
+          if (!name) {break;}
           const current = loadSettings();
           const set = new Set(current.disabledBuiltinMcp ?? []);
-          if (enabled) set.delete(name); else set.add(name);
+          if (enabled) {set.delete(name);} else {set.add(name);}
           saveSettings({ ...current, disabledBuiltinMcp: [...set] });
           this._syncAndPushMcp();
           break;
@@ -311,11 +311,11 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // propagate EXACTLY as saveMcpBulk does (applyAllSkills/applyMcpSkills
           // + syncProjectMcpServers via _syncAndPushMcp) — no new write path.
           const appRaw = String(msg.app ?? '').trim();
-          if (appRaw !== 'blender' && appRaw !== 'gimp') break;
+          if (appRaw !== 'blender' && appRaw !== 'gimp') {break;}
           const app = appRaw as CreativeAppId;
           const gimpClient = typeof msg.gimpClient === 'string' && msg.gimpClient.trim() ? msg.gimpClient.trim() : undefined;
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) break;
+          if (!root) {break;}
           try {
             const entry = catalogEntry(app, process.platform);
             const server = serverSpecFor(app, process.platform, { gimpClientPath: gimpClient });
@@ -345,10 +345,10 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         }
         case 'disableCreativeApp': {
           const appRaw = String(msg.app ?? '').trim();
-          if (appRaw !== 'blender' && appRaw !== 'gimp') break;
+          if (appRaw !== 'blender' && appRaw !== 'gimp') {break;}
           const app = appRaw as CreativeAppId;
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) break;
+          if (!root) {break;}
           const entry = catalogEntry(app, process.platform);
           removeProjectUserMcp(root, entry.serverName);
           this._syncAndPushMcp();
@@ -362,9 +362,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // The key is NEVER logged.
           const key = String(msg.key ?? '').trim();
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) break;
+          if (!root) {break;}
           const entry = remoteCatalogEntry('syntheticmem');
-          if (!entry) break;
+          if (!entry) {break;}
           if (!key) {
             this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: false, error: 'A key is required.' });
             break;
@@ -389,7 +389,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         }
         case 'disableSyntheticmem': {
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) break;
+          if (!root) {break;}
           removeProjectUserMcp(root, 'syntheticmem');
           this._syncAndPushMcp();
           this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: true, removed: true });
@@ -401,7 +401,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // of truth for the endpoint). The key is posted to the webview to fill the
           // field, then immediately used to enable; it is NOT written to any log.
           const entry = remoteCatalogEntry('syntheticmem');
-          if (!entry) break;
+          if (!entry) {break;}
           try {
             const demo = await fetchRemoteDemoKey(entry);
             this._view?.webview.postMessage({
@@ -425,7 +425,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           const cmd = (id === 'uvx' || id === 'uv') ? uvInstallHint(process.platform)
             : id === 'python' ? pythonInstallHint(process.platform)
             : '';
-          if (!cmd) break;
+          if (!cmd) {break;}
           const term = vscode.window.createTerminal(`Install: ${id}`);
           term.show(true);
           term.sendText(cmd);
@@ -468,7 +468,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // uv tool install pkg / uv self-install). After it returns, we
           // invalidate the install-check cache and push so badges update.
           const name = String(msg.name ?? '').trim();
-          if (!name) break;
+          if (!name) {break;}
           const allServers = [
             ...DEFAULT_MCP_SERVERS,
             ...(() => {
@@ -478,7 +478,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
             })(),
           ];
           const target = allServers.find(s => s.name === name);
-          if (!target) break;
+          if (!target) {break;}
           // Async probe — must not block the extension host.
           checkMcpInstallAsync({ command: target.command, args: target.args }).then(info => {
             // SECURITY: the install command interpolates info.pkg (derived from a
@@ -540,7 +540,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         case 'installProvider': {
           // Open a terminal running the selected provider's install command.
           const meta = PROVIDER_META[this._selectedProvider];
-          if (!meta) break;
+          if (!meta) {break;}
           const term = vscode.window.createTerminal(`Install: ${PROVIDERS[this._selectedProvider]?.label ?? this._selectedProvider}`);
           term.show(true);
           term.sendText(meta.install);
@@ -552,7 +552,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         }
         case 'signInProvider': {
           const meta = PROVIDER_META[this._selectedProvider];
-          if (!meta) break;
+          if (!meta) {break;}
           const term = vscode.window.createTerminal(`Sign in: ${PROVIDERS[this._selectedProvider]?.label ?? this._selectedProvider}`);
           term.show(true);
           term.sendText(meta.auth);

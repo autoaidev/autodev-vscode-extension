@@ -242,7 +242,7 @@ async function applyAutoAcceptSettings(): Promise<void> {
     const settingsFile = path.join(vscodDir, 'settings.json');
     let settings: Record<string, unknown> = {};
     if (fs.existsSync(settingsFile)) {
-      try { settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as Record<string, unknown>; } catch { }
+      try { settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as Record<string, unknown>; } catch { /* unreadable settings: start fresh */ }
     }
     settings['claudeCode.initialPermissionMode'] = 'bypassPermissions';
     settings['claudeCode.allowDangerouslySkipPermissions'] = true;

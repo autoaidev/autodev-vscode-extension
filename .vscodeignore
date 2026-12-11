@@ -15,3 +15,4 @@ PUBLISH.md
 coverage/**
 .c8rc.json
 SUBAGENT_IMPROVEMENTS.md
+eslint.config.mjs
