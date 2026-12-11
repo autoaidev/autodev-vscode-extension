@@ -2,6 +2,12 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.379] — 2026-12-11
+
+### Fixed
+- **Connect to Office brings the pixel-office MCP server back after a deprovision.** This version bundles CLI 1.4.225. `autodev deprovision` now records `pixel-office` in `disabledBuiltinMcp` so later syncs don't re-add it. An explicit Connect from the extension clears that opt-out, both when you connect to a different office and when you reconnect to the same one.
+- **The "resume session" toggle sticks.** Changing it in the sidebar now records it as your explicit choice, so the loop's one-time `resumeSession` migration no longer flips it back. Sidebar saves also keep the CLI's record of explicit settings.
+
 ## [1.0.378] — 2026-11-26
 
 ### Fixed

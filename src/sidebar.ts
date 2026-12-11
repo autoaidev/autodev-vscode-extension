@@ -18,6 +18,7 @@ import { ProviderId, ProviderConfig, PROVIDERS } from 'autodev-cli/providers';
 import { LoopState } from 'autodev-cli/taskLoop';
 import { taskLoopRunner } from 'autodev-cli/taskLoop';
 import { loadSettings, saveSettings, AutodevSettings, getBuiltinProfiles } from './settings';
+import { keepExplicitMarker, noteResumeSessionChoice } from './settingsIntent';
 import { applyMcpSkills, applyAllSkills } from 'autodev-cli/protocolSections';
 import { Task, parseTodo, pruneTodoToArchive } from 'autodev-cli/todo';
 import { todoWriter } from 'autodev-cli/todoWriteManager';
@@ -121,13 +122,20 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // form/quick-toggle payload persist it, or a *transient* fallback
           // provider (set during a rate-limit) would be written to disk as the
           // real provider and survive relaunch. Always keep the persisted value.
-          const next: AutodevSettings = { ...prev, ...(msg.settings as AutodevSettings), provider: prev.provider };
+          // The `_explicit` marker always comes from disk, never the webview copy.
+          const incoming = msg.settings as AutodevSettings;
+          const next: AutodevSettings = keepExplicitMarker(prev, { ...prev, ...incoming, provider: prev.provider });
           saveSettings(next);
+          const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+          // A changed "resume session" toggle is the user's choice: mark it
+          // explicit so the loop's one-time resumeSession migration never flips it.
+          if (root && incoming && 'resumeSession' in incoming) {
+            noteResumeSessionChoice(root, prev.resumeSession, next.resumeSession);
+          }
           this._startWatcher();
           // Sync hooks when enabled/scope changes.
           // Re-load after save so wsUrl is parsed into serverApiKey/serverBaseUrl.
           const saved = loadSettings();
-          const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
           if (root) { this._syncHooks(prev, saved, root); }
           // If the cozempic master switch was just turned on, run the (opt-in)
           // probe so the install banner / gated behavior update live. When off,

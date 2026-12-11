@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import { applySetupUrl, applyWsUrl } from 'autodev-cli/connect';
+import { ConfigManager } from 'autodev-cli/configManager';
 import { loadSettings } from './settings';
+import { clearOfficeMcpOptOut } from './settingsIntent';
 
 // ---------------------------------------------------------------------------
 // "Connect to Office" command
@@ -92,13 +94,22 @@ async function connectOffice(deps: ConnectDeps): Promise<void> {
     { location: vscode.ProgressLocation.Notification, title: 'AutoDev: Connecting to office…' },
     async () => {
       try {
+        // An explicit Connect undoes a prior `autodev deprovision` opt-out
+        // (disabledBuiltinMcp: ["pixel-office"]). The CLI option covers a bind
+        // to a different wsUrl; clearOfficeMcpOptOut covers a same-URL
+        // reconnect, which the CLI deliberately leaves alone for unattended
+        // re-binds but is a deliberate user action here.
         if (isWs) {
           // Plain office WS URL: parse + save + MCP sync (settings loader derives
           // serverBaseUrl/serverApiKey/webhookSlug from the URL).
-          applyWsUrl(root, url);
+          applyWsUrl(root, url, { reenableOfficeMcp: true });
         } else {
           // Signed setup URL: fetch credentials, then save + MCP sync.
-          await applySetupUrl(root, url);
+          await applySetupUrl(root, url, { reenableOfficeMcp: true });
+        }
+        if (clearOfficeMcpOptOut(root)) {
+          ConfigManager.syncProjectMcpServers(root);
+          log('Re-enabled the pixel-office MCP server (was deprovisioned)');
         }
         // Re-read the just-written settings to name the office in the toast.
         const s = loadSettings();
