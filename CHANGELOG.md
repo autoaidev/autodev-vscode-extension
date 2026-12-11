@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.380] — 2026-12-11
+
+### Changed
+- **Bundles the AutoDev CLI 1.6.0 shared core.** The task loop, TODO handling, providers and hooks now come from CLI 1.6.0. Every in-process loop also runs the CLI's harness engine (a hook bus plus a task registry). It writes its state under `.autodev/harness/` and the current turn to `.autodev/current-turn.json`. Set `AUTODEV_HARNESS_ENGINE=0` to turn the engine off. The agent profile and skills are re-synced from the CLI.
+
 ## [1.0.379] — 2026-12-11
 
 ### Fixed
