@@ -2,6 +2,16 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.381] — 2026-12-16
+
+### Changed
+- **Bundles the AutoDev CLI 1.9.0 shared core.** This adds attaching an office character to an existing folder or running agent, and changing the team leader at any time (`autodev office --set-leader` / `--clear-leader`). The agent profile and skills are re-synced from the CLI.
+
+### Fixed
+- **The extension leaves an attached folder alone.** In a folder the AutoDev app attached to an office character (your own project), activation no longer applies bypass permissions, writes config, installs hooks or plugins, or auto-starts a loop. "Start task loop" points you to the AutoDev app instead.
+- **Saving settings follows the folder's git-ignore mode.** An attached folder's `.gitignore` is never edited, and `.autodev/` always goes into `.git/info/exclude`. The `exclude` and `off` modes are honoured, and `gitignore` (the default) behaves as before. An unparseable `.autodev/settings.json` is no longer overwritten; you get a warning instead.
+- **An unparseable or commented `.vscode/settings.json` is left untouched** instead of being rewritten from scratch. The refusal is recorded in `.autodev/warnings.json`.
+
 ## [1.0.380] — 2026-12-11
 
 ### Changed
