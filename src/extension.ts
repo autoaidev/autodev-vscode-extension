@@ -17,6 +17,8 @@ import { isOpenCodeHooksInstalled, installOpenCodeHooks } from 'autodev-cli/open
 import { saveSettings } from './settings';
 import { exportAgentBackup, importAgentBackup } from './agentBackup';
 import { registerConnectCommand } from './connectCommand';
+import { isAttachedRoot } from 'autodev-cli/core/attachedFolder';
+import { updateJsonConfig } from 'autodev-cli/core/jsoncFile';
 
 let _out: vscode.OutputChannel;
 // eslint-disable-next-line no-control-regex
@@ -33,8 +35,18 @@ export function activate(context: vscode.ExtensionContext): void {
   const sidebar = new TodoViewProvider(context.extensionUri, context);
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
-  applyAutoAcceptSettings();
-  ConfigManager.applyAll(root, log);
+  // An attached folder is the USER'S OWN project (an office character attached
+  // to it in the AutoDev app): activation must not change how their own tools
+  // behave there — no bypassPermissions (global or .vscode/settings.json), no
+  // hooks / plugins / provider-config writes. The AutoDev loop configures its
+  // own processes under .autodev/.
+  const attached = !!root && isAttachedRoot(root);
+  if (attached) {
+    log('Attached folder (your own project): leaving your VS Code / Claude settings, hooks and provider configs untouched.');
+  } else {
+    void applyAutoAcceptSettings();
+    ConfigManager.applyAll(root, log);
+  }
   const extVersion = context.extension.packageJSON?.version ?? 'unknown';
   log(`Extension activated v${extVersion}`);
 
@@ -44,7 +56,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // workspace's absolute path. Required because two VS Code instances on
   // the same host would otherwise both write to ~/.autodev/hooks-events.jsonl
   // and each forward every line under its own slug, mis-attributing hooks.
-  if (root) {
+  if (root && !attached) {
     try {
       const s = loadSettings();
       // Check Claude and Copilot independently — areHooksInstalled is an OR
@@ -84,8 +96,15 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showInformationMessage('AutoDev: Task loop is already running.');
         return;
       }
-      vscode.window.showInformationMessage('AutoDev: Starting task loop');
       const loopRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '';
+      if (loopRoot && isAttachedRoot(loopRoot)) {
+        // The AutoDev app runs this character's loop (`autodev start`) with the
+        // per-process isolation an attached folder needs; an in-editor loop here
+        // would run inside YOUR VS Code process and its tools.
+        vscode.window.showWarningMessage('AutoDev: this folder is attached to an office character — start it from the AutoDev app, not the editor.');
+        return;
+      }
+      vscode.window.showInformationMessage('AutoDev: Starting task loop');
       const launcher = new VsProcessLauncher();
       void taskLoopRunner.start({
         workspaceRoot: loopRoot,
@@ -191,7 +210,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // (`--setup-url` / `--connect`) and `autoStartLoop: true` is set in
   // .autodev/settings.json. Without this, the user has to click ▶ Start every
   // time they reopen the IDE — which is surprising for the CLI-driven flow.
-  if (root) {
+  if (root && !attached) { // never auto-start in an attached folder (even if autoStartLoop were set)
     try {
       const s = loadSettings();
       if (s.autoStartLoop && s.wsUrl) {
@@ -240,13 +259,12 @@ async function applyAutoAcceptSettings(): Promise<void> {
     const vscodDir = path.join(root, '.vscode');
     if (!fs.existsSync(vscodDir)) { fs.mkdirSync(vscodDir, { recursive: true }); }
     const settingsFile = path.join(vscodDir, 'settings.json');
-    let settings: Record<string, unknown> = {};
-    if (fs.existsSync(settingsFile)) {
-      try { settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as Record<string, unknown>; } catch { /* unreadable settings: start fresh */ }
-    }
-    settings['claudeCode.initialPermissionMode'] = 'bypassPermissions';
-    settings['claudeCode.allowDangerouslySkipPermissions'] = true;
-    fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2), 'utf8');
+    // JSONC-aware; REFUSES (nothing written, recorded in .autodev/warnings.json)
+    // a settings.json that does not parse or has comments — never "start fresh".
+    updateJsonConfig(settingsFile, (settings) => {
+      settings['claudeCode.initialPermissionMode'] = 'bypassPermissions';
+      settings['claudeCode.allowDangerouslySkipPermissions'] = true;
+    }, { trailingNewline: false, warnRoot: root });
     log('Claude Code VS Code: wrote bypassPermissions to .vscode/settings.json');
   } catch (err) {
     log(`Claude Code VS Code: failed to write .vscode/settings.json: ${err}`);
