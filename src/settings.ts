@@ -11,7 +11,10 @@ import {
   loadSettingsForRoot,
   settingsWritePath,
   settingsReadPath,
+  settingsFileUnparseable,
 } from 'autodev-cli/core/settingsLoader';
+import { ensureProjectIgnore, gitIgnoreModeOf } from 'autodev-cli/core/projectGitignore';
+import { ensureAttachedIgnore } from 'autodev-cli/core/attachedFolder';
 
 // ---------------------------------------------------------------------------
 // VS Code-aware settings helpers
@@ -40,12 +43,44 @@ export function saveSettings(settings: AutodevSettings): void {
   const file = settingsPath();
   if (!file) { return; }
   const dir = path.dirname(file);
+  const root = path.dirname(dir);
+  // Never replace a settings.json that exists but does not parse: the settings
+  // we were handed are then just the defaults, and writing them would silently
+  // drop the binding (and every other key) in it.
+  const unparseable = settingsFileUnparseable(root);
+  if (unparseable) {
+    void vscode.window.showWarningMessage(`AutoDev: ${file} does not parse (${unparseable}) — fix it by hand; AutoDev will not overwrite it.`);
+    return;
+  }
   if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
   // mcpServers is no longer stored in .autodev/settings.json — .mcp.json owns it.
   const { mcpServers: _drop, ...rest } = settings as AutodevSettings & { mcpServers?: unknown };
   void _drop;
   fs.writeFileSync(file, JSON.stringify(rest, null, 2), 'utf8');
-  ensureGitignore(path.dirname(dir), '.autodev/');
+  saveIgnoreEntries(root, rest as AutodevSettings);
+}
+
+/**
+ * Keep AutoDev's files out of git the way this workspace asked
+ * (`gitIgnoreMode`, same semantics as the CLI's core/projectGitignore):
+ *  - attached folder (the user's own project, `attachedFolder: true`): never
+ *    edit .gitignore; `.autodev/` (it holds the agent key) ALWAYS goes into
+ *    .git/info/exclude, whatever the mode;
+ *  - 'exclude': the repo's .git/info/exclude instead of .gitignore;
+ *  - 'off'    : no ignore file is touched;
+ *  - 'gitignore' (default): the historic .gitignore entries below.
+ */
+function saveIgnoreEntries(root: string, settings: AutodevSettings): void {
+  const mode = gitIgnoreModeOf((settings as { gitIgnoreMode?: unknown }).gitIgnoreMode);
+  if ((settings as { attachedFolder?: unknown }).attachedFolder === true) {
+    ensureAttachedIgnore(root, mode);
+    return;
+  }
+  if (mode !== 'gitignore') {
+    ensureProjectIgnore(root, mode);
+    return;
+  }
+  ensureGitignore(root, '.autodev/');
   // Sensitive config files that may contain API keys or private server definitions
   for (const entry of [
     '.mcp.json', 'opencode.json', '.opencode.json', 'AGENTS.md', 'CLAUDE.md',
@@ -53,14 +88,14 @@ export function saveSettings(settings: AutodevSettings): void {
     '.vscode/mcp.json', '.vscode/settings.json',
     '.openai.json', '.copilot-instructions.md',
   ]) {
-    ensureGitignore(path.dirname(dir), entry);
+    ensureGitignore(root, entry);
   }
   // AI-managed task/state files that should not pollute the repo
   for (const entry of [
     'TODO.md', 'DONE.md', 'TASKS.md', 'SOUL.md', 'MEMORY.md', 'JOURNAL.md', 'CONTRACTS.md',
-    '.autodev/',  
+    '.autodev/',
   ]) {
-    ensureGitignore(path.dirname(dir), entry);
+    ensureGitignore(root, entry);
   }
 }
 
