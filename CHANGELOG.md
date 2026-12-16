@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.382] — 2026-12-16
+
+### Changed
+- **Bundles the AutoDev CLI 1.9.1 shared core.** In an attached folder, only AutoDev's private `.autodev` files (settings, MCP and provider configs) have to stay out of git. A team can now commit `SOUL.md` and the other shared character files. Matching the private files ignores case and supports globs. The agent profile and skills are re-synced from the CLI.
+
 ## [1.0.381] — 2026-12-16
 
 ### Changed
