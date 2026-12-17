@@ -2,6 +2,14 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.384] — 2026-12-17
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.0 shared core.** The office can no longer turn on accepting MCP servers that run programs on your computer. If you want that, run `autodev config set mcpUpdateEnabled true`. Plain http servers from the office, such as your character's memory, now work without it. The agent profile and skills are re-synced from the CLI.
+
+### Fixed
+- **A task loop no longer restarts when the office sends MCP servers it already has.**
+
 ## [1.0.383] — 2026-12-17
 
 ### Changed
