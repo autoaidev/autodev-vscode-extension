@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.383] — 2026-12-17
+
+### Changed
+- **Bundles the AutoDev CLI 1.9.2 shared core.** In an attached folder (your own project), a task loop now resumes only the session it stored itself, so it can't join a conversation you have open there. The agent profile and skills are re-synced from the CLI.
+
 ## [1.0.382] — 2026-12-16
 
 ### Changed
