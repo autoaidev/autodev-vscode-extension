@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.385] — 2026-12-18
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.1 shared core.** The extension now writes the same project .gitignore list as the CLI, so .grok/, .claude/, .opencode/, the Copilot CLI settings, .vscode/autodev.json, SOUL.md, LESSONS.md and .env stay out of git. The agent profile and skills are re-synced from the CLI.
+
 ## [1.0.384] — 2026-12-17
 
 ### Changed
