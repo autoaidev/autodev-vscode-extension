@@ -13,7 +13,7 @@ import {
   settingsReadPath,
   settingsFileUnparseable,
 } from 'autodev-cli/core/settingsLoader';
-import { ensureProjectIgnore, gitIgnoreModeOf } from 'autodev-cli/core/projectGitignore';
+import { ensureProjectGitignore, ensureProjectIgnore, gitIgnoreModeOf } from 'autodev-cli/core/projectGitignore';
 import { ensureAttachedIgnore } from 'autodev-cli/core/attachedFolder';
 
 // ---------------------------------------------------------------------------
@@ -68,7 +68,7 @@ export function saveSettings(settings: AutodevSettings): void {
  *    .git/info/exclude, whatever the mode;
  *  - 'exclude': the repo's .git/info/exclude instead of .gitignore;
  *  - 'off'    : no ignore file is touched;
- *  - 'gitignore' (default): the historic .gitignore entries below.
+ *  - 'gitignore' (default): the CLI's PROJECT_GITIGNORE_ENTRIES in .gitignore.
  */
 function saveIgnoreEntries(root: string, settings: AutodevSettings): void {
   const mode = gitIgnoreModeOf((settings as { gitIgnoreMode?: unknown }).gitIgnoreMode);
@@ -80,37 +80,10 @@ function saveIgnoreEntries(root: string, settings: AutodevSettings): void {
     ensureProjectIgnore(root, mode);
     return;
   }
-  ensureGitignore(root, '.autodev/');
-  // Sensitive config files that may contain API keys or private server definitions
-  for (const entry of [
-    '.mcp.json', 'opencode.json', '.opencode.json', 'AGENTS.md', 'CLAUDE.md',
-    '.claude/settings.json', '.claude/settings.local.json',
-    '.vscode/mcp.json', '.vscode/settings.json',
-    '.openai.json', '.copilot-instructions.md',
-  ]) {
-    ensureGitignore(root, entry);
-  }
-  // AI-managed task/state files that should not pollute the repo
-  for (const entry of [
-    'TODO.md', 'DONE.md', 'TASKS.md', 'SOUL.md', 'MEMORY.md', 'JOURNAL.md', 'CONTRACTS.md',
-    '.autodev/',
-  ]) {
-    ensureGitignore(root, entry);
-  }
+  // The CLI's list: one place for every file AutoDev or the agents write in a project.
+  ensureProjectGitignore(root);
 }
 
-/** Add `entry` to the project .gitignore if not already present. */
-function ensureGitignore(root: string, entry: string): void {
-  const gitignorePath = path.join(root, '.gitignore');
-  try {
-    let content = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
-    const lines = content.split('\n').map(l => l.trim());
-    if (lines.includes(entry)) { return; }
-    if (content.length > 0 && !content.endsWith('\n')) { content += '\n'; }
-    content += `${entry}\n`;
-    fs.writeFileSync(gitignorePath, content, 'utf8');
-  } catch { /* ignore — .gitignore may not be writable */ }
-}
 
 /** Open the settings file in the editor (create with defaults at the canonical path if missing). */
 export async function openSettingsFile(): Promise<void> {
