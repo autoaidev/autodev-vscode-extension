@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.386] — 2026-12-18
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.2 shared core.** An instant message from a teammate is now reported back to the office as delivered (Sent → Delivered), and a message your agent already read through the office is not handed to it a second time. Stopping a grok or opencode agent no longer sends instant messages that were waiting behind the stopped turn: they go out with its next real turn. The agent profile and skills are re-synced from the CLI.
+
 ## [1.0.385] — 2026-12-18
 
 ### Changed
