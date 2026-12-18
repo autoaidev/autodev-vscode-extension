@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.387] — 2026-12-18
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.3 shared core.** When the AI provider is down (HTTP 5xx, "Service Unavailable", overloaded, connection errors), the agent keeps its task and waits for the provider to come back, trying again at growing intervals up to 5 minutes apart, for up to 6 hours (`providerOutageMaxMinutes`). The office shows "Waiting for Grok" instead of Failed. Outages no longer use up the retry budget, and tasks an outage already failed in the last 24 hours are put back in the queue once. The agent profile and skills are re-synced from the CLI.
+
 ## [1.0.386] — 2026-12-18
 
 ### Changed
