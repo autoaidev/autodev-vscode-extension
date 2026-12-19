@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.388] — 2026-12-19
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.5 shared core.** A new agent-profile pillar, "Clean Up After Work", is on by default for every agent: before reporting a task done, the agent closes the browsers, dev servers, Xvfb displays and background processes it started, and deletes their temp profiles. Also carries 1.10.4: `hooks-events*.jsonl` logs are capped (default 50 MB) and pruned automatically instead of growing without limit. The agent profile and skills are re-synced from the CLI.
+
 ## [1.0.387] — 2026-12-18
 
 ### Changed
