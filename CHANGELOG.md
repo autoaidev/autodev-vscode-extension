@@ -2,6 +2,14 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.391] — 2026-12-20
+
+### Added
+- **Sign in to Grok or Claude from the office.** When the login is missing on this computer, the office's owner can sign in from the browser; the login itself stays here.
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.15 shared core.** A missing login no longer fails the task: the loop waits with it and continues by itself after a sign-in, also one you do by hand.
+
 ## [1.0.390] — 2026-12-20
 
 ### Security
