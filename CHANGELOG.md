@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.389] — 2026-12-20
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.10 shared core.** opencode-sdk no longer leaves orphaned `opencode serve` processes behind on error/cancel paths (each held ~400 MB): the server is now reaped SIGTERM → SIGKILL, and orphans left by a crashed host are swept before a new server starts. `.autodev/messages/` is now bounded (old combined `temp_*` files and all but the newest 100 `MESSAGE_*` files are removed; attachments are never touched). The "Clean Up After Work" pillar now tells agents to stop, by PID, every dev server and watcher they started (vite, `php artisan serve`, `http.server`, `next dev`, watchers).
+
 ## [1.0.388] — 2026-12-19
 
 ### Changed
