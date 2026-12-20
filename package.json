@@ -2,7 +2,7 @@
   "name": "autoaidev",
   "displayName": "AutoAIDev",
   "description": "Autonomous AI task loop: reads TODO.md, sends tasks to Claude CLI, Copilot CLI, or OpenCode, tracks progress, supports session resume, Discord, and webhooks",
-  "version": "1.0.389",
+  "version": "1.0.390",
   "publisher": "AutoAIDev",
   "author": "Peter Ivanov <peter@microweber.com>",
   "license": "MIT",
@@ -139,14 +139,13 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./ && node ./scripts/copy-cli-media.js && esbuild ./out/extension.js --bundle --platform=node --target=node20 --external:vscode --external:node-pty --external:@opencode-ai/sdk --outfile=./out/extension.bundle.js --format=cjs --minify --conditions=import",
+    "compile": "tsc -p ./ && node ./scripts/copy-cli-media.js && esbuild ./out/extension.js --bundle --platform=node --target=node20 --external:vscode --external:node-pty --outfile=./out/extension.bundle.js --format=cjs --minify --conditions=import",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src",
     "test": "node --test \"src/**/*.test.ts\"",
     "test:coverage": "c8 npm test"
   },
   "dependencies": {
-    "@opencode-ai/sdk": "^1.14.41",
     "@raylin01/claude-client": "^0.3.3",
     "adm-zip": "^0.6.1",
     "imapflow": "^1.0.171",
@@ -160,11 +159,17 @@
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.99.0",
     "autodev-cli": "file:../autodev-cli",
-    "c8": "^10.1.3",
+    "c8": "^12.0.0",
     "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "globals": "^17.15.0",
     "typescript": "^5.8.0",
     "typescript-eslint": "^8.75.0"
+  },
+  "overrides": {
+    "test-exclude": {
+      "glob": "^15.0.9",
+      "minimatch": "^11.0.19"
+    }
   }
 }

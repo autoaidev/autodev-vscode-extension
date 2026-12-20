@@ -2,6 +2,17 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.390] — 2026-12-20
+
+### Security
+- **Dependency vulnerabilities fixed.** `@opencode-ai/sdk`, which pins a `cross-spawn` with Windows command and argument injection flaws (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f), is no longer used: AutoDev starts and talks to `opencode serve` itself. `glob`, `minimatch` and `semver` (development only) are updated too.
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.14 shared core.** Claude telemetry and opencode session sharing are off by default, old Claude transcripts are bounded, Claude's Remote Control keeps working, and `.autodev/messages/` keeps the newest 300 messages (was 100).
+
+### Fixed
+- **opencode-sdk works in the packaged extension when native ACP is unavailable.** The server fallback needed a package that was never shipped in the extension.
+
 ## [1.0.389] — 2026-12-20
 
 ### Changed

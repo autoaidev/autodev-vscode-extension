@@ -47,6 +47,9 @@ export function activate(context: vscode.ExtensionContext): void {
     void applyAutoAcceptSettings();
     ConfigManager.applyAll(root, log);
   }
+  // opencode-cli runs in a visible terminal here, one command per turn. The shared
+  // core would otherwise keep a hidden persistent session (its CLI default).
+  process.env['AUTODEV_OPENCODE_CLI_PERSISTENT'] ??= 'off';
   const extVersion = context.extension.packageJSON?.version ?? 'unknown';
   log(`Extension activated v${extVersion}`);
 
