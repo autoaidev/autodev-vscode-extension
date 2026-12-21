@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
+import { PROJECT_GITIGNORE_ENTRIES } from 'autodev-cli/core/projectGitignore';
 
 // ---------------------------------------------------------------------------
 // AutoDev public OAuth client (VS Code extension).
@@ -92,9 +93,13 @@ export interface MemoryToken {
 }
 
 /**
- * OAuth-issued tokens kept in VS Code SecretStorage.
- * `autodev.office.<slug>` and `autodev.syntheticmem` are the source of truth.
- * A file copy exists only so the CLI loop or an MCP client can read it.
+ * OAuth-issued tokens kept in VS Code SecretStorage, one record per workspace
+ * root. SecretStorage itself is shared by every window, so the key is
+ * `autodev.office:<sha256(absolute root)>` or
+ * `autodev.syntheticmem:<sha256(absolute root)>`. The office slug lives in
+ * that workspace's workspaceState, not in globalState. A file copy exists
+ * only so the CLI loop or an MCP client can read it, and only inside the
+ * root that ran Connect.
  */
 export interface StoredOfficeToken {
   accessToken: string;
@@ -111,9 +116,13 @@ export interface StoredMemoryToken {
   agentName: string;
 }
 
-export const OFFICE_SECRET_PREFIX = 'autodev.office.';
-export const MEMORY_SECRET_KEY = 'autodev.syntheticmem';
-/** globalState key holding the office slug whose secret the loop should inject. Not a token. */
+export const OFFICE_SECRET_PREFIX = 'autodev.office:';
+export const MEMORY_SECRET_PREFIX = 'autodev.syntheticmem:';
+/**
+ * workspaceState key holding the office slug for the workspace that ran
+ * Connect. Not a token. Not globalState: a global slug made every window
+ * inject the same agent key.
+ */
 export const OFFICE_SLUG_STATE_KEY = 'autodev.oauth.officeSlug';
 
 /**
@@ -126,31 +135,38 @@ export const WEB_CONNECT_UNSUPPORTED =
 /**
  * Files that may hold an OAuth token copy for the CLI loop or an MCP client.
  * Each must be git-ignored and mode 0600.
+ *
+ * `autodev mcp add` writes the bearer through `saveProjectUserMcp` and
+ * `ConfigManager.syncProjectMcpServers` (autodev-cli `src/commands/mcp.ts`,
+ * `src/configManager.ts`). That sync's project files are `.mcp.json`,
+ * `.autodev/mcp-disabled.json`, `.vscode/mcp.json`, `opencode.json`,
+ * `.autodev/copilot-mcp.json`, `.grok/config.toml`, `.claude/settings.json`,
+ * and `.claude/settings.local.json` when it already exists. The office key
+ * also lands in `.autodev/settings.json`.
  */
 export const CREDENTIAL_FILES = [
   '.autodev/settings.json',
-  '.mcp.json',
   '.autodev/mcp-disabled.json',
-  '.claude/settings.local.json',
+  '.autodev/copilot-mcp.json',
+  '.mcp.json',
   '.vscode/mcp.json',
   'opencode.json',
   '.opencode.json',
+  '.grok/config.toml',
+  '.claude/settings.json',
+  '.claude/settings.local.json',
   '.github/copilot/settings.json',
   '.github/copilot/settings.local.json',
 ] as const;
 
-/** Ignore entries that cover {@link CREDENTIAL_FILES}. */
-export const CREDENTIAL_IGNORE_ENTRIES = [
-  '.autodev/',
-  '.mcp.json',
-  '.claude/',
-  '.claude/settings.local.json',
-  '.vscode/mcp.json',
-  'opencode.json',
-  '.opencode.json',
-  '.github/copilot/settings.json',
-  '.github/copilot/settings.local.json',
-] as const;
+/**
+ * Ignore entries that cover every file copy of a bearer.
+ * This is the CLI's own list (`PROJECT_GITIGNORE_ENTRIES` in
+ * `autodev-cli/src/core/projectGitignore.ts`), not a second copy, so `.grok/`
+ * cannot fall out of the extension's list while the CLI still writes
+ * `.grok/config.toml`.
+ */
+export const CREDENTIAL_IGNORE_ENTRIES: readonly string[] = PROJECT_GITIGNORE_ENTRIES;
 
 export interface CallbackResult {
   code?: string;
@@ -505,13 +521,58 @@ export function resolveMemoryMcpUrl(token: MemoryToken, issuer: string): string 
   return token.mcp_url;
 }
 
-/** SecretStorage key for one office. The slug is encoded so it cannot change the key prefix. */
-export function officeSecretKey(slug: string): string {
-  const trimmed = slug.trim();
-  if (!trimmed || trimmed.length > 128) {
-    throw new OAuthProtocolError('Office slug is missing.');
+/**
+ * Absolute path hashed into a SecretStorage key. `path.resolve` so
+ * `root/` and `root` are one workspace, and a relative path cannot collide
+ * with a different cwd later. The hash is sha256 of that absolute path.
+ */
+export function workspaceRootHash(root: string): string {
+  const trimmed = root.trim();
+  if (!trimmed) { throw new OAuthProtocolError('Workspace root is missing.'); }
+  return createHash('sha256').update(path.resolve(trimmed)).digest('hex');
+}
+
+/** SecretStorage key for the office token of this workspace root only. */
+export function officeSecretKey(root: string): string {
+  return `${OFFICE_SECRET_PREFIX}${workspaceRootHash(root)}`;
+}
+
+/** SecretStorage key for the SyntheticMem token of this workspace root only. */
+export function memorySecretKey(root: string): string {
+  return `${MEMORY_SECRET_PREFIX}${workspaceRootHash(root)}`;
+}
+
+/**
+ * Revoke only when this workspace stored an OAuth token and that exact token
+ * is the bearer in this workspace's MCP entry. A pasted or demo key, or
+ * another workspace's token, is not revoked.
+ */
+export function shouldRevokeSyntheticMem(
+  ownOAuthToken: string | undefined,
+  mcpBearer: string | undefined,
+): boolean {
+  if (!ownOAuthToken || !mcpBearer) { return false; }
+  return timingSafeStringEqual(ownOAuthToken, mcpBearer);
+}
+
+/** True when a gitignore entry from the CLI list covers `rel` (project-relative, `/` separators). */
+export function credentialIgnoreCovers(rel: string, entries: readonly string[] = CREDENTIAL_IGNORE_ENTRIES): boolean {
+  const norm = rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\//, '');
+  return entries.some((entry) => ignoreEntryCoversPath(entry, norm));
+}
+
+function ignoreEntryCoversPath(entry: string, rel: string): boolean {
+  let pattern = entry.trim();
+  if (!pattern || pattern.startsWith('#') || pattern.startsWith('!')) { return false; }
+  pattern = pattern.replace(/^\//, '');
+  if (pattern.endsWith('/')) {
+    const dir = pattern.slice(0, -1);
+    return rel === dir || rel.startsWith(`${dir}/`);
   }
-  return `${OFFICE_SECRET_PREFIX}${encodeURIComponent(trimmed)}`;
+  if (!pattern.includes('/')) {
+    return rel === pattern || rel.endsWith(`/${pattern}`) || rel.startsWith(`${pattern}/`);
+  }
+  return rel === pattern || rel.startsWith(`${pattern}/`);
 }
 
 export function serializeOfficeSecret(token: OfficeToken, issuer: string, connectUrl: string): string {

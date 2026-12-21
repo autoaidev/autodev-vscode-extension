@@ -204,7 +204,7 @@ async function connectOfficeByUrl(context: vscode.ExtensionContext, deps: Connec
         // A pasted invite is not an OAuth token. Drop the stored office secret
         // so the next loop start does not write the old OAuth key back over it.
         // Do not revoke: that key is the agent's own key.
-        await clearCurrentOfficeSecret(context);
+        await clearCurrentOfficeSecret(context, root);
         protectCredentialCopies(root);
         // Re-read the just-written settings to name the office in the toast.
         const s = loadSettings();

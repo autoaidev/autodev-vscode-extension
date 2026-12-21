@@ -374,9 +374,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           }
           try {
             // A pasted key replaces any OAuth-minted secret so a later sync
-            // does not write the old bearer back. Remove still revokes the
-            // key that is in the MCP entry.
-            await clearMemoryOAuthSecret(this._context);
+            // does not write the old bearer back. Remove revokes only when
+            // this workspace's own OAuth token is still the MCP bearer.
+            await clearMemoryOAuthSecret(this._context, root);
             const server = remoteServerSpec(entry, key);
             server._meta = { ...(server._meta || {}), catalogId: entry.id };
             const user = loadProjectUserMcp(root);

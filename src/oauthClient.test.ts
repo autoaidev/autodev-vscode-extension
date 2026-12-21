@@ -5,10 +5,13 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
+import { PROJECT_GITIGNORE_ENTRIES } from 'autodev-cli/core/projectGitignore';
 import {
   CODE_TTL_MS,
+  CREDENTIAL_FILES,
+  CREDENTIAL_IGNORE_ENTRIES,
   IDE_REDIRECT_URIS,
-  MEMORY_SECRET_KEY,
+  MEMORY_SECRET_PREFIX,
   MemoryPendingAuth,
   OAUTH_CLIENT_ID,
   OAuthProtocolError,
@@ -31,6 +34,8 @@ import {
   listenForLoopbackCallback,
   loopbackRequestTargetsListener,
   officeConnectUrl,
+  credentialIgnoreCovers,
+  memorySecretKey,
   officeSecretKey,
   parseMemoryToken,
   parseOfficeToken,
@@ -43,8 +48,10 @@ import {
   revokeRequestBody,
   runOAuthSignIn,
   serializeMemorySecret,
+  shouldRevokeSyntheticMem,
   startAuth,
   tokenRequestBody,
+  workspaceRootHash,
   type MemoryToken,
   type OfficeToken,
 } from './oauthClient.ts';
@@ -305,9 +312,20 @@ test('memory token parser reads agent id and name and mcp_url', () => {
   assert.equal(stored?.accessToken, 'agt_demo');
   assert.equal(stored?.issuer, SYNTHETICMEM_ISSUER);
   assert.equal(stored?.agentId, '42');
-  assert.equal(MEMORY_SECRET_KEY, 'autodev.syntheticmem');
-  assert.equal(officeSecretKey('hq'), `${OFFICE_SECRET_PREFIX}hq`);
-  assert.equal(officeSecretKey('a/b'), `${OFFICE_SECRET_PREFIX}a%2Fb`);
+  const rootA = path.resolve('/tmp/autodev-ws-a');
+  const rootB = path.resolve('/tmp/autodev-ws-b');
+  assert.equal(OFFICE_SECRET_PREFIX, 'autodev.office:');
+  assert.equal(MEMORY_SECRET_PREFIX, 'autodev.syntheticmem:');
+  assert.equal(officeSecretKey(rootA), `${OFFICE_SECRET_PREFIX}${createHash('sha256').update(rootA).digest('hex')}`);
+  assert.equal(memorySecretKey(rootA), `${MEMORY_SECRET_PREFIX}${workspaceRootHash(rootA)}`);
+  assert.notEqual(officeSecretKey(rootA), officeSecretKey(rootB));
+  assert.notEqual(memorySecretKey(rootA), memorySecretKey(rootB));
+  assert.equal(officeSecretKey(`${rootA}/`), officeSecretKey(rootA));
+  assert.equal(shouldRevokeSyntheticMem('agt_own', 'agt_own'), true);
+  assert.equal(shouldRevokeSyntheticMem('agt_own', 'agt_pasted'), false);
+  assert.equal(shouldRevokeSyntheticMem(undefined, 'agt_pasted'), false);
+  assert.equal(shouldRevokeSyntheticMem('agt_own', undefined), false);
+  assert.equal(shouldRevokeSyntheticMem('agt_own', ''), false);
 });
 
 test('memory token error field is an OAuth error, not a connection', () => {
@@ -642,17 +660,48 @@ test('credential copies are git-ignored and mode 0600', () => {
     fs.writeFileSync(settings, '{"wsUrl":"wss://example/ws?token=secret"}\n', { mode: 0o644 });
     const mcp = path.join(root, '.mcp.json');
     fs.writeFileSync(mcp, '{"mcpServers":{}}\n', { mode: 0o644 });
+    const grok = path.join(root, '.grok', 'config.toml');
+    fs.mkdirSync(path.dirname(grok), { recursive: true });
+    fs.writeFileSync(grok, 'bearer = "hidden"\n', { mode: 0o644 });
     const added = ensureCredentialGitignore(root);
     assert.ok(added.includes('.autodev/'));
     assert.ok(added.includes('.mcp.json'));
+    assert.ok(added.includes('.grok/'));
     assert.deepEqual(ensureCredentialGitignore(root), []);
     const ignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
     assert.match(ignore, /^\.autodev\/$/m);
     assert.match(ignore, /^\.mcp\.json$/m);
+    assert.match(ignore, /^\.grok\/$/m);
     chmodCredentialFiles(root);
     assert.equal(fs.statSync(settings).mode & 0o777, 0o600);
     assert.equal(fs.statSync(mcp).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(grok).mode & 0o777, 0o600);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('credential ignore list is the CLI projectGitignore list and covers every mcp add bearer file', () => {
+  assert.equal(CREDENTIAL_IGNORE_ENTRIES, PROJECT_GITIGNORE_ENTRIES);
+  // Files `autodev mcp add` can write a bearer into. Source:
+  // autodev-cli src/commands/mcp.ts (`add` → sync) and
+  // src/configManager.ts ConfigManager.syncProjectMcpServers, plus
+  // src/core/projectMcp.ts saveProjectUserMcp (.autodev/mcp-disabled.json).
+  const mcpAddBearerFiles = [
+    '.mcp.json',
+    '.autodev/mcp-disabled.json',
+    '.vscode/mcp.json',
+    'opencode.json',
+    '.autodev/copilot-mcp.json',
+    '.grok/config.toml',
+    '.claude/settings.json',
+    '.claude/settings.local.json',
+  ];
+  for (const file of mcpAddBearerFiles) {
+    assert.equal(credentialIgnoreCovers(file), true, `${file} is not covered by the CLI gitignore list`);
+  }
+  for (const file of CREDENTIAL_FILES) {
+    assert.equal(credentialIgnoreCovers(file), true, `${file} is chmod'd but not git-ignored`);
+  }
+  assert.equal(credentialIgnoreCovers('.grok/config.toml'), true);
 });
