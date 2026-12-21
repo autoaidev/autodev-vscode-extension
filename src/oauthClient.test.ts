@@ -1,35 +1,50 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
+import * as fs from 'fs';
 import * as http from 'http';
+import * as os from 'os';
+import * as path from 'path';
 import { createHash } from 'crypto';
 import {
   CODE_TTL_MS,
   IDE_REDIRECT_URIS,
+  MEMORY_SECRET_KEY,
   MemoryPendingAuth,
   OAUTH_CLIENT_ID,
   OAuthProtocolError,
+  OFFICE_SECRET_PREFIX,
   PENDING_TTL_MS,
   PIXEL_OFFICE_ISSUER,
   SYNTHETICMEM_ISSUER,
+  WEB_CONNECT_UNSUPPORTED,
   base64url,
   buildAuthorizeUrl,
+  chmodCredentialFiles,
   chooseRedirect,
   createPkce,
+  ensureCredentialGitignore,
   finishFromCallback,
   isAllowedRedirectUri,
+  isTrustedRevokeEndpoint,
   isTrustedTokenEndpoint,
   issuerOrigin,
+  listenForLoopbackCallback,
   loopbackRequestTargetsListener,
   officeConnectUrl,
+  officeSecretKey,
   parseMemoryToken,
   parseOfficeToken,
   parseOAuthCallback,
+  parseStoredMemoryToken,
   redactOAuthText,
   resolveMemoryMcpUrl,
+  revokeAccessToken,
+  revokeEndpoint,
+  revokeRequestBody,
   runOAuthSignIn,
+  serializeMemorySecret,
   startAuth,
   tokenRequestBody,
-  listenForLoopbackCallback,
   type MemoryToken,
   type OfficeToken,
 } from './oauthClient.ts';
@@ -91,7 +106,7 @@ test('redirect allow-list is exact', () => {
   }
 });
 
-test('known editor schemes use the editor URI, including remote and web', () => {
+test('known editor schemes use the editor URI, including remote; web is unsupported', () => {
   assert.deepEqual(chooseRedirect({ uriScheme: 'vscode', uiKind: 'desktop' }), {
     kind: 'ide',
     redirectUri: 'vscode://autoaidev.autoaidev/connect',
@@ -104,11 +119,16 @@ test('known editor schemes use the editor URI, including remote and web', () => 
     redirectUri: 'vscode://autoaidev.autoaidev/connect',
   });
   assert.deepEqual(chooseRedirect({ uriScheme: 'vscode', uiKind: 'web' }), {
-    kind: 'ide',
-    redirectUri: 'vscode://autoaidev.autoaidev/connect',
+    kind: 'unsupported',
+    reason: 'web',
   });
+  assert.deepEqual(chooseRedirect({ uriScheme: 'theia', uiKind: 'web', remoteName: 'wsl' }), {
+    kind: 'unsupported',
+    reason: 'web',
+  });
+  assert.equal(WEB_CONNECT_UNSUPPORTED.includes('not supported'), true);
+  assert.equal(WEB_CONNECT_UNSUPPORTED.toLowerCase().includes('paste'), true);
   assert.deepEqual(chooseRedirect({ uriScheme: 'theia', uiKind: 'desktop' }), { kind: 'loopback' });
-  assert.deepEqual(chooseRedirect({ uriScheme: 'theia', uiKind: 'web', remoteName: 'wsl' }), { kind: 'loopback' });
 });
 
 test('issuer is https, or http only on 127.0.0.1', () => {
@@ -246,28 +266,48 @@ test('office token parser requires the contract fields', () => {
   );
 });
 
-test('memory token parser takes the key and an optional mcp url', () => {
+test('memory token parser reads agent id and name and mcp_url', () => {
   const parsed = parseMemoryToken({
     access_token: 'agt_demo',
     token_type: 'Bearer',
-    api_url: 'https://syntheticmem.com',
     mcp_url: 'https://syntheticmem.com/api/mcp',
-    memory: { slug: 'ada', name: 'Ada' },
+    agent: { id: '42', name: 'Ada' },
+    api_url: 'https://syntheticmem.com',
+    memory: { slug: 'ignored', name: 'Ignored' },
   });
   assert.equal(parsed.access_token, 'agt_demo');
   assert.equal(parsed.mcp_url, 'https://syntheticmem.com/api/mcp');
-  assert.equal(parsed.memory?.name, 'Ada');
-  const fromAgent = parseMemoryToken({
+  assert.equal(parsed.agent.id, '42');
+  assert.equal(parsed.agent.name, 'Ada');
+  assert.equal('memory' in parsed, false);
+  assert.equal('api_url' in parsed, false);
+  const numeric = parseMemoryToken({
     access_token: 'agt_demo',
     token_type: 'Bearer',
-    agent: { slug: 'ada', name: '' },
+    agent: { id: 7, name: 'Ada' },
+    mcp_url: 'https://syntheticmem.com/api/mcp',
   });
-  assert.equal(fromAgent.memory?.slug, 'ada');
+  assert.equal(numeric.agent.id, '7');
   assert.equal(resolveMemoryMcpUrl(parsed, SYNTHETICMEM_ISSUER), 'https://syntheticmem.com/api/mcp');
-  assert.equal(resolveMemoryMcpUrl(fromAgent, SYNTHETICMEM_ISSUER), undefined);
   const foreign: MemoryToken = { ...parsed, mcp_url: 'http://169.254.169.254/latest' };
   assert.throws(() => resolveMemoryMcpUrl(foreign, SYNTHETICMEM_ISSUER), /does not match/);
-  assert.throws(() => resolveMemoryMcpUrl(fromAgent, 'https://memory.example'), /MCP address/);
+  assert.throws(() => parseMemoryToken({
+    access_token: 'agt_demo',
+    token_type: 'Bearer',
+    memory: { slug: 'ada', name: 'Ada' },
+  }), /agent/);
+  assert.throws(() => parseMemoryToken({
+    access_token: 'agt_demo',
+    token_type: 'Bearer',
+    agent: { id: 'ada', name: 'Ada' },
+  }), /mcp_url/);
+  const stored = parseStoredMemoryToken(serializeMemorySecret(parsed, SYNTHETICMEM_ISSUER));
+  assert.equal(stored?.accessToken, 'agt_demo');
+  assert.equal(stored?.issuer, SYNTHETICMEM_ISSUER);
+  assert.equal(stored?.agentId, '42');
+  assert.equal(MEMORY_SECRET_KEY, 'autodev.syntheticmem');
+  assert.equal(officeSecretKey('hq'), `${OFFICE_SECRET_PREFIX}hq`);
+  assert.equal(officeSecretKey('a/b'), `${OFFICE_SECRET_PREFIX}a%2Fb`);
 });
 
 test('memory token error field is an OAuth error, not a connection', () => {
@@ -483,9 +523,8 @@ test('memory sign-in returns the bearer key', async () => {
     res.end(JSON.stringify(ok ? {
       access_token: 'agt_permanent',
       token_type: 'Bearer',
-      api_url: 'https://syntheticmem.com',
+      agent: { id: 9, name: 'Ada memory' },
       mcp_url: 'https://syntheticmem.com/api/mcp',
-      memory: { slug: 'ada', name: 'Ada memory' },
     } : { error: 'invalid_grant' }));
   });
   const loop = await listenForLoopbackCallback();
@@ -516,7 +555,8 @@ test('memory sign-in returns the bearer key', async () => {
     if (result.scope !== 'memory') { return; }
     assert.equal(result.memory.access_token, 'agt_permanent');
     assert.equal(result.memory.mcp_url, 'https://syntheticmem.com/api/mcp');
-    assert.equal(result.memory.memory?.name, 'Ada memory');
+    assert.equal(result.memory.agent.id, '9');
+    assert.equal(result.memory.agent.name, 'Ada memory');
   } finally {
     await loop.close();
     await tokenServer.close();
@@ -550,5 +590,69 @@ test('a failure while opening the browser does not leave the loopback waiter unh
   } finally {
     process.off('unhandledRejection', onUnhandled);
     await loop.close();
+  }
+});
+
+test('revoke posts the SyntheticMem token and client id and does not keep the token in errors', async () => {
+  const body = new URLSearchParams(revokeRequestBody({ token: 'agt_secret' }));
+  assert.equal(body.get('token'), 'agt_secret');
+  assert.equal(body.get('client_id'), 'autodev-vscode');
+  assert.equal(body.has('client_secret'), false);
+  assert.equal(revokeEndpoint(SYNTHETICMEM_ISSUER), 'https://syntheticmem.com/oauth/revoke');
+  assert.equal(isTrustedRevokeEndpoint('https://syntheticmem.com/oauth/revoke'), true);
+  assert.equal(isTrustedRevokeEndpoint('https://syntheticmem.com/oauth/token'), false);
+  assert.equal(isTrustedRevokeEndpoint('http://evil.example/oauth/revoke'), false);
+
+  let seen = '';
+  const server = await listenTokenServer((posted, res) => {
+    seen = posted;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  try {
+    await revokeAccessToken({ issuer: server.origin, token: 'agt_secret' });
+    const params = new URLSearchParams(seen);
+    assert.equal(params.get('token'), 'agt_secret');
+    assert.equal(params.get('client_id'), 'autodev-vscode');
+  } finally {
+    await server.close();
+  }
+
+  const failing = await listenTokenServer((_posted, res) => {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'invalid_client', error_description: 'agt_secret leaked' }));
+  });
+  try {
+    await assert.rejects(
+      () => revokeAccessToken({ issuer: failing.origin, token: 'agt_secret' }),
+      (err: unknown) => err instanceof OAuthProtocolError
+        && !String((err as Error).message).includes('agt_secret'),
+    );
+  } finally {
+    await failing.close();
+  }
+});
+
+test('credential copies are git-ignored and mode 0600', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-oauth-'));
+  try {
+    const settingsDir = path.join(root, '.autodev');
+    fs.mkdirSync(settingsDir, { recursive: true });
+    const settings = path.join(settingsDir, 'settings.json');
+    fs.writeFileSync(settings, '{"wsUrl":"wss://example/ws?token=secret"}\n', { mode: 0o644 });
+    const mcp = path.join(root, '.mcp.json');
+    fs.writeFileSync(mcp, '{"mcpServers":{}}\n', { mode: 0o644 });
+    const added = ensureCredentialGitignore(root);
+    assert.ok(added.includes('.autodev/'));
+    assert.ok(added.includes('.mcp.json'));
+    assert.deepEqual(ensureCredentialGitignore(root), []);
+    const ignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
+    assert.match(ignore, /^\.autodev\/$/m);
+    assert.match(ignore, /^\.mcp\.json$/m);
+    chmodCredentialFiles(root);
+    assert.equal(fs.statSync(settings).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(mcp).mode & 0o777, 0o600);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

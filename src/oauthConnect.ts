@@ -2,31 +2,47 @@ import * as vscode from 'vscode';
 import { applyWsUrl } from 'autodev-cli/connect';
 import { ConfigManager } from 'autodev-cli/configManager';
 import { remoteCatalogEntry, remoteServerSpec } from 'autodev-cli/core/mcpCatalog';
-import { loadProjectUserMcp, saveProjectUserMcp } from 'autodev-cli/core/projectMcp';
+import { loadProjectUserMcp, removeProjectUserMcp, saveProjectUserMcp } from 'autodev-cli/core/projectMcp';
+import { ensureGitExclude, gitExcludeFile, gitIgnoreModeOf } from 'autodev-cli/core/projectGitignore';
+import { ensureAttachedIgnore, isAttachedRoot } from 'autodev-cli/core/attachedFolder';
+import { loadSettingsForRoot } from 'autodev-cli/core/settingsLoader';
 import { applyAllSkills, applyMcpSkills } from 'autodev-cli/protocolSections';
 import { clearOfficeMcpOptOut } from './settingsIntent';
 import { loadSettings } from './settings';
 import {
   CallbackResult,
+  CREDENTIAL_IGNORE_ENTRIES,
+  chmodCredentialFiles,
   chooseRedirect,
-  PENDING_TTL_MS as pendingTtlMs,
+  ensureCredentialGitignore,
   finishFromCallback,
   isAllowedRedirectUri,
   isTrustedTokenEndpoint,
   issuerOrigin,
   listenForLoopbackCallback,
+  MEMORY_SECRET_KEY,
   MemoryPendingAuth,
   MemoryToken,
+  OFFICE_SLUG_STATE_KEY,
   OfficeToken,
   OAUTH_CLIENT_ID as oauthClientId,
+  officeConnectUrl,
+  officeSecretKey,
   OAuthProtocolError,
   OAuthScope,
-  officeConnectUrl,
+  parseStoredMemoryToken,
+  parseStoredOfficeToken,
   PendingAuth,
+  PENDING_TTL_MS as pendingTtlMs,
   redactOAuthText,
   resolveMemoryMcpUrl,
+  revokeAccessToken,
   runOAuthSignIn,
   safeDisplayLabel,
+  serializeMemorySecret,
+  serializeOfficeSecret,
+  SYNTHETICMEM_ISSUER,
+  WEB_CONNECT_UNSUPPORTED,
   type LoopbackHandle,
   type RedirectChoice,
 } from './oauthClient';
@@ -189,42 +205,214 @@ async function clearPersisted(context: vscode.ExtensionContext, generation: numb
   });
 }
 
-/** Write the office token the way `autodev connect` writes a WebSocket URL. */
-export function applyOfficeConnection(root: string, token: OfficeToken): { slug: string; label: string } {
-  applyWsUrl(root, officeConnectUrl(token), { reenableOfficeMcp: true });
+/**
+ * Git-ignore and mode 0600 every file that holds a token copy.
+ * SecretStorage is the source of truth; these files exist only because the
+ * CLI loop and MCP clients read them. Office keys are not revoked.
+ */
+export function protectCredentialCopies(root: string): void {
+  try {
+    const settings = loadSettingsForRoot(root) as { gitIgnoreMode?: unknown };
+    const mode = gitIgnoreModeOf(settings.gitIgnoreMode);
+    if (isAttachedRoot(root)) {
+      // Attached folders keep secrets under .autodev/ and do not edit .gitignore.
+      ensureAttachedIgnore(root, mode);
+    } else if (mode === 'exclude' && gitExcludeFile(root)) {
+      ensureGitExclude(root, [...CREDENTIAL_IGNORE_ENTRIES]);
+    } else {
+      // 'gitignore', 'off', or a folder that is not a git repo. 'off' would
+      // otherwise leave the token in a file git can commit. The owner decision
+      // requires these paths to be git-ignored. Only the credential paths are
+      // added — not the CLI's full ignore list.
+      ensureCredentialGitignore(root);
+    }
+  } catch {
+    try { ensureCredentialGitignore(root); } catch { /* ignore file unwritable */ }
+  }
+  chmodCredentialFiles(root);
+}
+
+function bearerFromEntry(entry: unknown): string {
+  if (!entry || typeof entry !== 'object') { return ''; }
+  const headers = (entry as { headers?: unknown }).headers;
+  if (!headers || typeof headers !== 'object') { return ''; }
+  const record = headers as Record<string, unknown>;
+  const raw = record.Authorization ?? record.authorization;
+  if (typeof raw !== 'string') { return ''; }
+  const match = /^Bearer\s+(\S+)$/i.exec(raw.trim());
+  return match ? match[1] : '';
+}
+
+function urlFromEntry(entry: unknown): string | undefined {
+  if (!entry || typeof entry !== 'object') { return undefined; }
+  const url = (entry as { url?: unknown }).url;
+  return typeof url === 'string' && url.length > 0 ? url : undefined;
+}
+
+function issuerFromMcpUrl(mcpUrl: string | undefined): string | undefined {
+  if (!mcpUrl) { return undefined; }
+  try { return issuerOrigin(mcpUrl); } catch { return undefined; }
+}
+
+function writeMemoryEntry(root: string, accessToken: string, mcpUrl: string): void {
+  const entry = remoteCatalogEntry('syntheticmem');
+  if (!entry) { throw new OAuthProtocolError('SyntheticMem is not available in this AutoDev build.'); }
+  const server = remoteServerSpec(entry, accessToken);
+  server.url = mcpUrl;
+  server._meta = { ...(server._meta || {}), catalogId: entry.id };
+  const user = loadProjectUserMcp(root);
+  user[entry.id] = server;
+  saveProjectUserMcp(root, user);
+  try { applyAllSkills(root); applyMcpSkills(root, loadSettings()); } catch { /* same as the paste-key path */ }
+}
+
+/** Write the office token into SecretStorage, then the git-ignored 0600 file the CLI loop reads. */
+export async function applyOfficeConnection(
+  context: vscode.ExtensionContext,
+  root: string,
+  token: OfficeToken,
+  issuer: string,
+): Promise<{ slug: string; label: string }> {
+  const connectUrl = officeConnectUrl(token);
+  // Secret first. The file written below is a copy the CLI loop has to read.
+  // This key is the agent's own key — never send it to /oauth/revoke.
+  await context.secrets.store(
+    officeSecretKey(token.office.slug),
+    serializeOfficeSecret(token, issuer, connectUrl),
+  );
+  await context.globalState.update(OFFICE_SLUG_STATE_KEY, token.office.slug);
+  applyWsUrl(root, connectUrl, { reenableOfficeMcp: true });
   if (clearOfficeMcpOptOut(root)) {
     ConfigManager.syncProjectMcpServers(root);
   }
+  protectCredentialCopies(root);
   return {
     slug: token.office.slug,
     label: token.office.name || token.office.slug,
   };
 }
 
-/** Write the memory token the way the SyntheticMem "paste a key" action does. */
-export function applyMemoryConnection(root: string, token: MemoryToken, issuer: string): { label: string } {
-  const entry = remoteCatalogEntry('syntheticmem');
-  if (!entry) { throw new OAuthProtocolError('SyntheticMem is not available in this AutoDev build.'); }
+/** Write the memory token into SecretStorage, then the git-ignored 0600 MCP entry. */
+export async function applyMemoryConnection(
+  context: vscode.ExtensionContext,
+  root: string,
+  token: MemoryToken,
+  issuer: string,
+): Promise<{ label: string }> {
   const mcpUrl = resolveMemoryMcpUrl(token, issuer);
-  const server = remoteServerSpec(entry, token.access_token);
-  if (mcpUrl) { server.url = mcpUrl; }
-  server._meta = { ...(server._meta || {}), catalogId: entry.id };
-  const user = loadProjectUserMcp(root);
-  user[entry.id] = server;
-  saveProjectUserMcp(root, user);
-  try { applyAllSkills(root); applyMcpSkills(root, loadSettings()); } catch { /* same as the paste-key path */ }
+  await context.secrets.store(MEMORY_SECRET_KEY, serializeMemorySecret(token, issuer));
+  writeMemoryEntry(root, token.access_token, mcpUrl);
   ConfigManager.syncProjectMcpServers(root);
-  return { label: safeDisplayLabel(token.memory?.name || token.memory?.slug || 'SyntheticMem') || 'SyntheticMem' };
+  protectCredentialCopies(root);
+  const label = safeDisplayLabel(token.agent.name || token.agent.id || 'SyntheticMem') || 'SyntheticMem';
+  return { label };
 }
 
-function reportConnected(
+/**
+ * Project the office secret onto the settings file the task loop reads.
+ * No-op when this workspace has no OAuth office token. Does not revoke.
+ */
+export async function injectOfficeTokenFromSecret(context: vscode.ExtensionContext, root: string): Promise<void> {
+  if (!root) { return; }
+  const slug = context.globalState.get<string>(OFFICE_SLUG_STATE_KEY);
+  if (!slug) { return; }
+  let raw: string | undefined;
+  try { raw = await context.secrets.get(officeSecretKey(slug)); } catch { return; }
+  const stored = parseStoredOfficeToken(raw);
+  if (!stored) { return; }
+  const settings = loadSettingsForRoot(root);
+  const same = settings.serverApiKey === stored.accessToken && settings.wsUrl === stored.connectUrl;
+  if (!same) {
+    applyWsUrl(root, stored.connectUrl, { reenableOfficeMcp: true });
+    if (clearOfficeMcpOptOut(root)) { ConfigManager.syncProjectMcpServers(root); }
+  }
+  protectCredentialCopies(root);
+}
+
+/**
+ * Project the SyntheticMem secret onto the MCP entry before a sync.
+ * Returns true when the file copy was rewritten.
+ */
+export async function injectMemoryTokenFromSecret(context: vscode.ExtensionContext, root: string): Promise<boolean> {
+  if (!root) { return false; }
+  let raw: string | undefined;
+  try { raw = await context.secrets.get(MEMORY_SECRET_KEY); } catch { return false; }
+  const stored = parseStoredMemoryToken(raw);
+  if (!stored) { return false; }
+  const entry = remoteCatalogEntry('syntheticmem');
+  if (!entry) { return false; }
+  const current = loadProjectUserMcp(root)[entry.id];
+  const same = bearerFromEntry(current) === stored.accessToken && urlFromEntry(current) === stored.mcpUrl;
+  if (!same) { writeMemoryEntry(root, stored.accessToken, stored.mcpUrl); }
+  protectCredentialCopies(root);
+  return !same;
+}
+
+/** Read both secrets and refresh the file copies the CLI and MCP clients read. */
+export async function injectStoredTokens(context: vscode.ExtensionContext, root: string): Promise<void> {
+  await injectOfficeTokenFromSecret(context, root);
+  const memoryChanged = await injectMemoryTokenFromSecret(context, root);
+  if (memoryChanged) {
+    try { ConfigManager.syncProjectMcpServers(root); } catch { /* the sync caller reports this */ }
+    protectCredentialCopies(root);
+  }
+}
+
+/** Drop the OAuth office secret without revoking it. A pasted invite replaces that copy. */
+export async function clearCurrentOfficeSecret(context: vscode.ExtensionContext): Promise<void> {
+  const slug = context.globalState.get<string>(OFFICE_SLUG_STATE_KEY);
+  if (slug) {
+    try { await context.secrets.delete(officeSecretKey(slug)); } catch { /* already gone */ }
+  }
+  await context.globalState.update(OFFICE_SLUG_STATE_KEY, undefined);
+}
+
+/** Drop the OAuth SyntheticMem secret. Does not revoke and does not edit MCP config. */
+export async function clearMemoryOAuthSecret(context: vscode.ExtensionContext): Promise<void> {
+  try { await context.secrets.delete(MEMORY_SECRET_KEY); } catch { /* already gone */ }
+}
+
+/**
+ * Remove SyntheticMem. Revoke the key at {issuer}/oauth/revoke first
+ * (OAuth-minted issuer when we have one, otherwise the MCP URL's origin).
+ * Office agent keys are never revoked.
+ */
+export async function disconnectSyntheticMem(
+  context: vscode.ExtensionContext,
+  root: string,
+): Promise<{ revoked: boolean; warning?: string }> {
+  let raw: string | undefined;
+  try { raw = await context.secrets.get(MEMORY_SECRET_KEY); } catch { raw = undefined; }
+  const stored = parseStoredMemoryToken(raw);
+  const entry = remoteCatalogEntry('syntheticmem');
+  const current = entry ? loadProjectUserMcp(root)[entry.id] : undefined;
+  const token = stored?.accessToken || bearerFromEntry(current);
+  const issuer = stored?.issuer || issuerFromMcpUrl(urlFromEntry(current)) || SYNTHETICMEM_ISSUER;
+  let warning: string | undefined;
+  let revoked = false;
+  if (token) {
+    try {
+      await revokeAccessToken({ issuer, token });
+      revoked = true;
+    } catch (err) {
+      warning = err instanceof Error ? redactOAuthText(err.message) : 'Could not revoke the SyntheticMem key.';
+    }
+  }
+  await clearMemoryOAuthSecret(context);
+  if (entry) { removeProjectUserMcp(root, entry.id); }
+  protectCredentialCopies(root);
+  return { revoked, warning };
+}
+
+async function reportConnected(
   next: OAuthDeps,
   result: { scope: 'office'; office: OfficeToken } | { scope: 'memory'; memory: MemoryToken },
   root: string,
   issuer: string,
-): void {
+  context: vscode.ExtensionContext,
+): Promise<void> {
   if (result.scope === 'office') {
-    const applied = applyOfficeConnection(root, result.office);
+    const applied = await applyOfficeConnection(context, root, result.office, issuer);
     const label = safeDisplayLabel(applied.label) || 'office';
     const slug = safeDisplayLabel(applied.slug) || 'office';
     next.onConnected();
@@ -232,10 +420,19 @@ function reportConnected(
     vscode.window.showInformationMessage(`AutoDev: Connected to office ${label}`);
     return;
   }
-  const applied = applyMemoryConnection(root, result.memory, issuer);
+  const applied = await applyMemoryConnection(context, root, result.memory, issuer);
   next.onConnected();
   next.log('Connected to SyntheticMem');
   vscode.window.showInformationMessage(`AutoDev: SyntheticMem connected — ${applied.label}`);
+}
+
+/** Browser editors cannot finish a vscode:// redirect. Offer paste-a-URL instead. */
+async function explainWebConnectUnsupported(): Promise<void> {
+  const paste = 'Paste a URL';
+  const picked = await vscode.window.showWarningMessage(`AutoDev: ${WEB_CONNECT_UNSUPPORTED}`, paste);
+  if (picked === paste) {
+    await vscode.commands.executeCommand('autodev.connectOffice', 'paste');
+  }
 }
 
 function withSignInDeadline(inner: Promise<CallbackResult>): Promise<CallbackResult> {
@@ -285,6 +482,15 @@ export async function startOAuthSignIn(
     vscode.window.showWarningMessage('AutoDev: Open a workspace folder before connecting.');
     return;
   }
+  const choice = chooseRedirect({
+    uriScheme: vscode.env.uriScheme,
+    remoteName: vscode.env.remoteName,
+    uiKind: vscode.env.uiKind === vscode.UIKind.Web ? 'web' : 'desktop',
+  });
+  if (choice.kind === 'unsupported') {
+    await explainWebConnectUnsupported();
+    return;
+  }
   const generation = ++signInGeneration;
   const previousAbort = activeAbort;
   const previousLoop = activeLoopback;
@@ -295,11 +501,6 @@ export async function startOAuthSignIn(
   previousAbort?.abort();
   const stillCurrent = (): boolean => generation === signInGeneration;
 
-  const choice = chooseRedirect({
-    uriScheme: vscode.env.uriScheme,
-    remoteName: vscode.env.remoteName,
-    uiKind: vscode.env.uiKind === vscode.UIKind.Web ? 'web' : 'desktop',
-  });
   const title = scope === 'office' ? 'AutoDev: Sign in to Pixel Office…' : 'AutoDev: Sign in to SyntheticMem…';
   let loopback: LoopbackHandle | undefined;
   const remembering = new RememberingPending();
@@ -356,7 +557,7 @@ export async function startOAuthSignIn(
         if (!stillCurrent()) { return; }
         await clearPersisted(context, generation);
         if (!stillCurrent()) { return; }
-        reportConnected(next, result, root, origin);
+        await reportConnected(next, result, root, origin, context);
       },
     );
   } catch (err) {
@@ -439,7 +640,7 @@ async function resumePersistedSignIn(callback: CallbackResult): Promise<void> {
     });
     if (generation !== signInGeneration || signInInFlight) { return; }
     await clearPersisted(context, generation);
-    reportConnected(next, result, stored.workspaceRoot, new URL(stored.tokenUrl).origin);
+    await reportConnected(next, result, stored.workspaceRoot, new URL(stored.tokenUrl).origin, context);
   } catch (err) {
     if (generation !== signInGeneration || signInInFlight) { return; }
     await clearPersisted(context, generation);

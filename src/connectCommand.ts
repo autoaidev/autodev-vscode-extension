@@ -3,7 +3,7 @@ import { applySetupUrl, applyWsUrl } from 'autodev-cli/connect';
 import { ConfigManager } from 'autodev-cli/configManager';
 import { loadSettings } from './settings';
 import { clearOfficeMcpOptOut } from './settingsIntent';
-import { registerOAuthUriHandler, startOAuthSignIn } from './oauthConnect';
+import { clearCurrentOfficeSecret, protectCredentialCopies, registerOAuthUriHandler, startOAuthSignIn } from './oauthConnect';
 import { issuerOrigin, PIXEL_OFFICE_ISSUER as pixelOfficeIssuer, SYNTHETICMEM_ISSUER as syntheticMemIssuer, type OAuthScope } from './oauthClient';
 
 // ---------------------------------------------------------------------------
@@ -93,16 +93,17 @@ async function connectOffice(
 
   let mode = parseConnectMode(arg);
   if (!mode) {
+    const web = vscode.env.uiKind === vscode.UIKind.Web;
     const picked = await vscode.window.showQuickPick(
       [
         {
           label: '$(sign-in) Sign in to Pixel Office',
-          description: 'One click in the browser',
+          description: web ? 'Not supported in the browser editor — paste a URL' : 'One click in the browser',
           mode: 'office' as const,
         },
         {
           label: '$(sign-in) Sign in to SyntheticMem',
-          description: 'Hosted memory for this agent',
+          description: web ? 'Not supported in the browser editor — paste a URL' : 'Hosted memory for this agent',
           mode: 'memory' as const,
         },
         {
@@ -123,7 +124,7 @@ async function connectOffice(
   }
 
   if (mode === 'paste') {
-    await connectOfficeByUrl(deps);
+    await connectOfficeByUrl(context, deps);
     return;
   }
 
@@ -150,7 +151,7 @@ async function connectOffice(
   await startOAuthSignIn(context, scope, issuer, deps);
 }
 
-async function connectOfficeByUrl(deps: ConnectDeps): Promise<void> {
+async function connectOfficeByUrl(context: vscode.ExtensionContext, deps: ConnectDeps): Promise<void> {
   const { log, onConnected } = deps;
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (!root) {
@@ -200,6 +201,11 @@ async function connectOfficeByUrl(deps: ConnectDeps): Promise<void> {
           ConfigManager.syncProjectMcpServers(root);
           log('Re-enabled the pixel-office MCP server (was deprovisioned)');
         }
+        // A pasted invite is not an OAuth token. Drop the stored office secret
+        // so the next loop start does not write the old OAuth key back over it.
+        // Do not revoke: that key is the agent's own key.
+        await clearCurrentOfficeSecret(context);
+        protectCredentialCopies(root);
         // Re-read the just-written settings to name the office in the toast.
         const s = loadSettings();
         const slug = s.webhookSlug || 'office';

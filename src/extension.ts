@@ -17,6 +17,8 @@ import { isOpenCodeHooksInstalled, installOpenCodeHooks } from 'autodev-cli/open
 import { saveSettings } from './settings';
 import { exportAgentBackup, importAgentBackup } from './agentBackup';
 import { registerConnectCommand } from './connectCommand';
+import { injectStoredTokens } from './oauthConnect';
+import { redactOAuthText } from './oauthClient';
 import { isAttachedRoot } from 'autodev-cli/core/attachedFolder';
 import { updateJsonConfig } from 'autodev-cli/core/jsoncFile';
 
@@ -108,6 +110,10 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       vscode.window.showInformationMessage('AutoDev: Starting task loop');
+      if (loopRoot) {
+        try { await injectStoredTokens(context, loopRoot); }
+        catch (err) { log(`Token inject failed: ${redactOAuthText(err instanceof Error ? err.message : String(err))}`); }
+      }
       const launcher = new VsProcessLauncher();
       void taskLoopRunner.start({
         workspaceRoot: loopRoot,

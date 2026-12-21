@@ -1,5 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
+import * as fs from 'fs';
 import * as http from 'http';
+import * as path from 'path';
 
 // ---------------------------------------------------------------------------
 // AutoDev public OAuth client (VS Code extension).
@@ -22,13 +24,15 @@ import * as http from 'http';
 //   access_token is the agent connection key today's `connect` writes
 //   (the `token` query on ws_url / serverApiKey).
 //
-// SyntheticMem `memory` token — the task text was truncated after "{".
-// It is read as the same shape, with the MCP endpoint in place of ws_url:
-//   { access_token, token_type: 'Bearer', memory?: {slug, name},
-//     api_url?, mcp_url? }
+// SyntheticMem `memory` token (shared contract):
+//   { access_token, token_type: 'Bearer', agent: {id, name}, mcp_url }
 //   access_token is the bearer key the SyntheticMem MCP entry stores
-//   (the same key a pasted agt_… value becomes). mcp_url overrides the
-//   catalog endpoint when the server sends one.
+//   (the same key a pasted agt_… value becomes). mcp_url is that MCP
+//   endpoint. There is no memory:{slug,name} and no api_url.
+//
+// POST {issuer}/oauth/revoke (RFC 7009) revokes a SyntheticMem access
+// token. Body is token + client_id. Office keys are not revoked: they
+// are the agent's own connection key.
 // ---------------------------------------------------------------------------
 
 export const OAUTH_CLIENT_ID = 'autodev-vscode';
@@ -74,13 +78,79 @@ export interface OfficeToken {
   ws_url: string;
 }
 
+/** SyntheticMem agent reference. `id` is the server's agent id (string or number in JSON). */
+export interface MemoryAgentRef {
+  id: string;
+  name: string;
+}
+
 export interface MemoryToken {
   access_token: string;
   token_type: 'Bearer';
-  api_url?: string;
-  mcp_url?: string;
-  memory?: { slug: string; name: string };
+  agent: MemoryAgentRef;
+  mcp_url: string;
 }
+
+/**
+ * OAuth-issued tokens kept in VS Code SecretStorage.
+ * `autodev.office.<slug>` and `autodev.syntheticmem` are the source of truth.
+ * A file copy exists only so the CLI loop or an MCP client can read it.
+ */
+export interface StoredOfficeToken {
+  accessToken: string;
+  issuer: string;
+  slug: string;
+  connectUrl: string;
+}
+
+export interface StoredMemoryToken {
+  accessToken: string;
+  issuer: string;
+  mcpUrl: string;
+  agentId: string;
+  agentName: string;
+}
+
+export const OFFICE_SECRET_PREFIX = 'autodev.office.';
+export const MEMORY_SECRET_KEY = 'autodev.syntheticmem';
+/** globalState key holding the office slug whose secret the loop should inject. Not a token. */
+export const OFFICE_SLUG_STATE_KEY = 'autodev.oauth.officeSlug';
+
+/**
+ * Shown when uiKind is web. vscode:// would open the desktop app, so the
+ * browser sign-in never returns to this window.
+ */
+export const WEB_CONNECT_UNSUPPORTED =
+  'One-click Connect is not supported in the browser version of this editor. The sign-in redirect would open the desktop app, so it never finishes here. Paste a setup URL or WebSocket URL instead.';
+
+/**
+ * Files that may hold an OAuth token copy for the CLI loop or an MCP client.
+ * Each must be git-ignored and mode 0600.
+ */
+export const CREDENTIAL_FILES = [
+  '.autodev/settings.json',
+  '.mcp.json',
+  '.autodev/mcp-disabled.json',
+  '.claude/settings.local.json',
+  '.vscode/mcp.json',
+  'opencode.json',
+  '.opencode.json',
+  '.github/copilot/settings.json',
+  '.github/copilot/settings.local.json',
+] as const;
+
+/** Ignore entries that cover {@link CREDENTIAL_FILES}. */
+export const CREDENTIAL_IGNORE_ENTRIES = [
+  '.autodev/',
+  '.mcp.json',
+  '.claude/',
+  '.claude/settings.local.json',
+  '.vscode/mcp.json',
+  'opencode.json',
+  '.opencode.json',
+  '.github/copilot/settings.json',
+  '.github/copilot/settings.local.json',
+] as const;
 
 export interface CallbackResult {
   code?: string;
@@ -152,7 +222,8 @@ export function ideRedirectUri(uriScheme: string): string | undefined {
 
 export type RedirectChoice =
   | { kind: 'ide'; redirectUri: string }
-  | { kind: 'loopback' };
+  | { kind: 'loopback' }
+  | { kind: 'unsupported'; reason: 'web' };
 
 /**
  * Prefer the editor URI whenever this app's scheme is on the allow-list.
@@ -161,6 +232,10 @@ export type RedirectChoice =
  * A remote loopback must be turned into a client-reachable 127.0.0.1 URL
  * (vscode.env.asExternalUri) by the caller — the extension host's own
  * 127.0.0.1 is not the browser's.
+ *
+ * Browser-hosted editors (`uiKind: web`) cannot complete one-click Connect:
+ * `vscode://` opens the desktop app, and loopback is not the user's browser.
+ * Callers must say so and offer paste-a-URL instead of starting sign-in.
  */
 export function chooseRedirect(env: {
   uriScheme: string;
@@ -168,7 +243,7 @@ export function chooseRedirect(env: {
   uiKind: 'desktop' | 'web';
 }): RedirectChoice {
   void env.remoteName;
-  void env.uiKind;
+  if (env.uiKind === 'web') { return { kind: 'unsupported', reason: 'web' }; }
   const uri = ideRedirectUri(env.uriScheme);
   if (uri) { return { kind: 'ide', redirectUri: uri }; }
   return { kind: 'loopback' };
@@ -201,6 +276,10 @@ export function authorizeEndpoint(issuer: string): string {
 
 export function tokenEndpoint(issuer: string): string {
   return `${issuerOrigin(issuer)}/oauth/token`;
+}
+
+export function revokeEndpoint(issuer: string): string {
+  return `${issuerOrigin(issuer)}/oauth/revoke`;
 }
 
 export function buildAuthorizeUrl(args: {
@@ -256,6 +335,14 @@ export function startAuth(opts: {
     authorizeUrl,
     createdAt: opts.now ?? Date.now(),
   };
+}
+
+/** RFC 7009 revocation. No client_secret — public client. */
+export function revokeRequestBody(args: { token: string; clientId?: string }): string {
+  const body = new URLSearchParams();
+  body.set('token', args.token);
+  body.set('client_id', args.clientId ?? OAUTH_CLIENT_ID);
+  return body.toString();
 }
 
 /** application/x-www-form-urlencoded body. No client_secret — public client. */
@@ -327,11 +414,6 @@ function requireHttpUrl(value: unknown, label: string, protocols: readonly strin
   return value.trim();
 }
 
-function optionalHttpUrl(value: unknown, label: string, protocols: readonly string[]): string | undefined {
-  if (value == null || value === '') { return undefined; }
-  return requireHttpUrl(value, label, protocols);
-}
-
 function assertBearer(obj: Record<string, unknown>): void {
   const tokenType = obj.token_type;
   if (typeof tokenType !== 'string' || tokenType.toLowerCase() !== 'bearer') {
@@ -375,6 +457,19 @@ export function parseOfficeToken(json: unknown): OfficeToken {
   };
 }
 
+function memoryAgentRef(value: unknown): MemoryAgentRef {
+  if (!isRecord(value)) { throw new OAuthProtocolError('Token response is missing agent.'); }
+  const rawId = value.id;
+  const id = typeof rawId === 'string'
+    ? rawId.trim()
+    : typeof rawId === 'number' && Number.isInteger(rawId) && rawId >= 0
+      ? String(rawId)
+      : '';
+  if (!id) { throw new OAuthProtocolError('Token response agent.id is missing.'); }
+  if (typeof value.name !== 'string') { throw new OAuthProtocolError('Token response agent.name is missing.'); }
+  return { id, name: value.name.trim() };
+}
+
 export function parseMemoryToken(json: unknown): MemoryToken {
   if (!isRecord(json)) { throw new OAuthProtocolError('Token response was not a JSON object.'); }
   if (typeof json.error === 'string' && json.error) {
@@ -385,31 +480,21 @@ export function parseMemoryToken(json: unknown): MemoryToken {
   if (typeof accessToken !== 'string' || accessToken.trim().length === 0) {
     throw new OAuthProtocolError('Token response is missing access_token.');
   }
-  const memory = namedRef(json.memory, 'memory', false) ?? namedRef(json.agent, 'agent', false);
   return {
     access_token: accessToken.trim(),
     token_type: 'Bearer',
-    api_url: optionalHttpUrl(json.api_url, 'api_url', ['https:', 'http:']),
-    mcp_url: optionalHttpUrl(json.mcp_url, 'mcp_url', ['https:', 'http:']),
-    memory,
+    agent: memoryAgentRef(json.agent),
+    mcp_url: requireHttpUrl(json.mcp_url, 'mcp_url', ['https:', 'http:']),
   };
 }
 
 /**
  * MCP URL to store for a memory token.
- * Returns undefined when the client should keep the SyntheticMem catalog URL.
  * A server-supplied mcp_url must be the same origin as the issuer that minted
  * the token — otherwise the bearer would be sent to whatever host the JSON named.
- * A custom issuer that omits mcp_url must not fall through to the public catalog.
  */
-export function resolveMemoryMcpUrl(token: MemoryToken, issuer: string): string | undefined {
+export function resolveMemoryMcpUrl(token: MemoryToken, issuer: string): string {
   const origin = issuerOrigin(issuer);
-  if (!token.mcp_url) {
-    if (origin !== SYNTHETICMEM_ISSUER) {
-      throw new OAuthProtocolError('This sign-in server did not return an MCP address.');
-    }
-    return undefined;
-  }
   let parsed: URL;
   try { parsed = new URL(token.mcp_url); } catch {
     throw new OAuthProtocolError('Memory token mcp_url is not a URL.');
@@ -420,15 +505,130 @@ export function resolveMemoryMcpUrl(token: MemoryToken, issuer: string): string 
   return token.mcp_url;
 }
 
-/** Token URL this client is willing to POST a code and verifier to. */
-export function isTrustedTokenEndpoint(tokenUrl: string): boolean {
+/** SecretStorage key for one office. The slug is encoded so it cannot change the key prefix. */
+export function officeSecretKey(slug: string): string {
+  const trimmed = slug.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw new OAuthProtocolError('Office slug is missing.');
+  }
+  return `${OFFICE_SECRET_PREFIX}${encodeURIComponent(trimmed)}`;
+}
+
+export function serializeOfficeSecret(token: OfficeToken, issuer: string, connectUrl: string): string {
+  const stored: StoredOfficeToken = {
+    accessToken: token.access_token,
+    issuer: issuerOrigin(issuer),
+    slug: token.office.slug,
+    connectUrl,
+  };
+  return JSON.stringify(stored);
+}
+
+export function parseStoredOfficeToken(raw: string | undefined): StoredOfficeToken | undefined {
+  if (!raw) { return undefined; }
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { return undefined; }
+  if (!isRecord(value)) { return undefined; }
+  const accessToken = value.accessToken;
+  const issuer = value.issuer;
+  const slug = value.slug;
+  const connectUrl = value.connectUrl;
+  if (typeof accessToken !== 'string' || accessToken.length === 0) { return undefined; }
+  if (typeof issuer !== 'string' || typeof slug !== 'string' || typeof connectUrl !== 'string') { return undefined; }
+  if (!accessToken.trim() || !issuer.trim() || !slug.trim() || !connectUrl.trim()) { return undefined; }
+  return { accessToken, issuer, slug, connectUrl };
+}
+
+export function serializeMemorySecret(token: MemoryToken, issuer: string): string {
+  const stored: StoredMemoryToken = {
+    accessToken: token.access_token,
+    issuer: issuerOrigin(issuer),
+    mcpUrl: token.mcp_url,
+    agentId: token.agent.id,
+    agentName: token.agent.name,
+  };
+  return JSON.stringify(stored);
+}
+
+export function parseStoredMemoryToken(raw: string | undefined): StoredMemoryToken | undefined {
+  if (!raw) { return undefined; }
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { return undefined; }
+  if (!isRecord(value)) { return undefined; }
+  const accessToken = value.accessToken;
+  const issuer = value.issuer;
+  const mcpUrl = value.mcpUrl;
+  const agentId = value.agentId;
+  const agentName = value.agentName;
+  if (typeof accessToken !== 'string' || accessToken.length === 0) { return undefined; }
+  if (typeof issuer !== 'string' || typeof mcpUrl !== 'string') { return undefined; }
+  if (typeof agentId !== 'string' || typeof agentName !== 'string') { return undefined; }
+  if (!accessToken.trim() || !issuer.trim() || !mcpUrl.trim()) { return undefined; }
+  return { accessToken, issuer, mcpUrl, agentId, agentName };
+}
+
+function ignoreLineKey(line: string): string {
+  return line.trim().replace(/^\//, '').replace(/\/$/, '');
+}
+
+/**
+ * Append the credential ignore entries to `<root>/.gitignore` when they are
+ * missing. Does not remove anything the project already ignores.
+ */
+export function ensureCredentialGitignore(root: string): string[] {
+  const gitignorePath = path.join(root, '.gitignore');
+  let content = '';
+  try {
+    if (fs.existsSync(gitignorePath)) { content = fs.readFileSync(gitignorePath, 'utf8'); }
+  } catch {
+    return [];
+  }
+  const present = new Set(content.split(/\r?\n/).map(ignoreLineKey).filter(Boolean));
+  const missing: string[] = [];
+  for (const entry of CREDENTIAL_IGNORE_ENTRIES) {
+    const key = ignoreLineKey(entry);
+    if (!present.has(key)) {
+      present.add(key);
+      missing.push(entry);
+    }
+  }
+  if (missing.length === 0) { return []; }
+  if (content.length > 0 && !content.endsWith('\n')) { content += '\n'; }
+  fs.writeFileSync(gitignorePath, content + missing.join('\n') + '\n', 'utf8');
+  return missing;
+}
+
+/** Mode 0600 on every credential file that exists. Missing files are skipped. */
+export function chmodCredentialFiles(root: string): void {
+  for (const rel of CREDENTIAL_FILES) {
+    const file = path.join(root, ...rel.split('/'));
+    try {
+      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) { continue; }
+      fs.chmodSync(file, 0o600);
+    } catch {
+      /* non-POSIX filesystems */
+    }
+  }
+}
+
+function isTrustedOAuthPost(url: string, pathname: string): boolean {
   let parsed: URL;
-  try { parsed = new URL(tokenUrl); } catch { return false; }
+  try { parsed = new URL(url); } catch { return false; }
   if (parsed.username || parsed.password) { return false; }
-  if (parsed.pathname !== '/oauth/token') { return false; }
+  if (parsed.pathname !== pathname) { return false; }
   if (parsed.search !== '' || parsed.hash !== '') { return false; }
   if (parsed.protocol === 'https:') { return true; }
   return parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1';
+}
+
+/** Token URL this client is willing to POST a code and verifier to. */
+export function isTrustedTokenEndpoint(tokenUrl: string): boolean {
+  return isTrustedOAuthPost(tokenUrl, '/oauth/token');
+}
+
+/** Revoke URL this client is willing to POST a SyntheticMem access token to. */
+export function isTrustedRevokeEndpoint(revokeUrl: string): boolean {
+  return isTrustedOAuthPost(revokeUrl, '/oauth/revoke');
 }
 
 /**
@@ -547,6 +747,51 @@ export async function exchangeCode(args: {
     throw new OAuthProtocolError(oauthErrorMessage(error, description), error);
   }
   return json;
+}
+
+/**
+ * POST {issuer}/oauth/revoke for a SyntheticMem access token.
+ * Office agent keys must not be passed here — they are the agent's own key.
+ * An empty body and HTTP 200 count as success (RFC 7009). The token is not
+ * included in any thrown message.
+ */
+export async function revokeAccessToken(args: {
+  issuer: string;
+  token: string;
+  fetchImpl?: FetchLike;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const token = args.token.trim();
+  if (!token) { throw new OAuthProtocolError('There is no SyntheticMem key to revoke.'); }
+  const revokeUrl = revokeEndpoint(args.issuer);
+  if (!isTrustedRevokeEndpoint(revokeUrl)) {
+    throw new OAuthProtocolError('Refusing to send the key to that revoke address.');
+  }
+  const fetchImpl = args.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+  let response: { status: number; text(): Promise<string> };
+  try {
+    response = await fetchImpl(revokeUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Accept': 'application/json',
+      },
+      body: revokeRequestBody({ token }),
+      redirect: 'error',
+      signal: args.signal,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new OAuthProtocolError(`Could not reach the revoke endpoint. ${redactOAuthText(message)}`);
+  }
+  if (response.status === 200) { return; }
+  const raw = await response.text();
+  let error = 'invalid_response';
+  try {
+    const json: unknown = JSON.parse(raw);
+    if (isRecord(json) && typeof json.error === 'string' && json.error) { error = json.error; }
+  } catch { /* non-JSON error body */ }
+  throw new OAuthProtocolError(oauthErrorMessage(error, undefined), error);
 }
 
 export async function finishFromCallback(args: {
