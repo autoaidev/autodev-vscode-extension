@@ -146,6 +146,8 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'openSettings': void vscode.commands.executeCommand('autodev.openSettings'); break;
+        case 'signInOffice': void vscode.commands.executeCommand('autodev.connectOffice', 'office'); break;
+        case 'signInMemory': void vscode.commands.executeCommand('autodev.connectOffice', 'memory'); break;
         case 'openFile': {
           const filePath = msg.filePath as string;
           if (filePath) {
