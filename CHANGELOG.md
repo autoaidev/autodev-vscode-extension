@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.393] — 2026-12-21
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.17 shared core.** A Grok or opencode task that makes no progress for 3 turns now gets one more try in a fresh conversation before it is set aside.
+
 ## [1.0.392] — 2026-12-21
 
 ### Fixed
