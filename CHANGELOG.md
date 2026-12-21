@@ -2,6 +2,15 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.392] — 2026-12-21
+
+### Fixed
+- **Bundles the AutoDev CLI 1.10.16 shared core.** Instant messages to a Grok or opencode agent no longer pile up and get answered again every turn. A message counts as delivered once the model has it; it is retried at most 3 times and dropped after 2 hours.
+
+### Added
+- **A loop that makes no progress pauses.** After 6 turns with no closed task, no new message, no commit and no file change, the office shows it as paused, with Resume and Fresh conversation.
+- **Fresh conversation.** `/new`, or the office's Fresh conversation button, starts the agent on a new conversation with an empty message queue.
+
 ## [1.0.391] — 2026-12-20
 
 ### Added
