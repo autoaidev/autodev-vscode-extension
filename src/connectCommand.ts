@@ -3,12 +3,18 @@ import { applySetupUrl, applyWsUrl } from 'autodev-cli/connect';
 import { ConfigManager } from 'autodev-cli/configManager';
 import { loadSettings } from './settings';
 import { clearOfficeMcpOptOut } from './settingsIntent';
+import { clearCurrentOfficeSecret, protectCredentialCopies, registerOAuthUriHandler, startOAuthSignIn } from './oauthConnect';
+import { issuerOrigin, PIXEL_OFFICE_ISSUER as pixelOfficeIssuer, SYNTHETICMEM_ISSUER as syntheticMemIssuer, type OAuthScope } from './oauthClient';
 
 // ---------------------------------------------------------------------------
-// "Connect to Office" command
+// "Connect" command
 //
-// Replaces the fiddly hand-paste of a raw WebSocket URL into a Settings field
-// with a dedicated flow: the user pastes EITHER a signed pixel-office setup URL
+// One-click sign-in (OAuth authorization code + PKCE, client autodev-vscode)
+// is the primary path: Pixel Office scope `office`, SyntheticMem scope
+// `memory`. Pasting a setup URL or WebSocket URL still works and is the same
+// bundled-CLI connect code as before:
+//
+// the user pastes EITHER a signed pixel-office setup URL
 // (GET /api/offices/{slug}/agents/{id}/credentials → data.setupUrl) OR a plain
 // office WebSocket URL (wss://host?token=…&endpoint=…). Both are consumed by
 // the exact same code the bundled `autodev connect` command runs:
@@ -38,13 +44,26 @@ interface ConnectDeps {
   onConnected: () => void;
 }
 
-/** Register the `autodev.connectOffice` command. */
+type ConnectMode = 'office' | 'memory' | 'paste' | 'office-custom';
+
+function parseConnectMode(arg: unknown): ConnectMode | undefined {
+  const value = typeof arg === 'string' ? arg
+    : arg && typeof arg === 'object' && 'mode' in arg ? (arg as { mode?: unknown }).mode
+    : undefined;
+  if (value === 'office' || value === 'memory' || value === 'paste' || value === 'office-custom') {
+    return value;
+  }
+  return undefined;
+}
+
+/** Register `autodev.connectOffice` and the OAuth redirect handler. */
 export function registerConnectCommand(
   context: vscode.ExtensionContext,
   deps: ConnectDeps,
 ): void {
   context.subscriptions.push(
-    vscode.commands.registerCommand('autodev.connectOffice', () => connectOffice(deps)),
+    registerOAuthUriHandler(context, deps),
+    vscode.commands.registerCommand('autodev.connectOffice', (arg?: unknown) => connectOffice(context, deps, arg)),
   );
 }
 
@@ -61,7 +80,78 @@ function redactUrls(text: string, secret: string): string {
   return out;
 }
 
-async function connectOffice(deps: ConnectDeps): Promise<void> {
+async function connectOffice(
+  context: vscode.ExtensionContext,
+  deps: ConnectDeps,
+  arg?: unknown,
+): Promise<void> {
+  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!root) {
+    vscode.window.showWarningMessage('AutoDev: Open a workspace folder before connecting to an office.');
+    return;
+  }
+
+  let mode = parseConnectMode(arg);
+  if (!mode) {
+    const web = vscode.env.uiKind === vscode.UIKind.Web;
+    const picked = await vscode.window.showQuickPick(
+      [
+        {
+          label: '$(sign-in) Sign in to Pixel Office',
+          description: web ? 'Not supported in the browser editor — paste a URL' : 'One click in the browser',
+          mode: 'office' as const,
+        },
+        {
+          label: '$(sign-in) Sign in to SyntheticMem',
+          description: web ? 'Not supported in the browser editor — paste a URL' : 'Hosted memory for this agent',
+          mode: 'memory' as const,
+        },
+        {
+          label: '$(link) Paste a setup URL or WebSocket URL',
+          description: 'Invite link you already have',
+          mode: 'paste' as const,
+        },
+        {
+          label: '$(server) Sign in to a self-hosted Pixel Office',
+          description: 'Use a different office address',
+          mode: 'office-custom' as const,
+        },
+      ],
+      { title: 'AutoDev: Connect', ignoreFocusOut: true, placeHolder: 'Sign in, or paste an invite link' },
+    );
+    if (!picked) { return; }
+    mode = picked.mode;
+  }
+
+  if (mode === 'paste') {
+    await connectOfficeByUrl(context, deps);
+    return;
+  }
+
+  let issuer = mode === 'memory' ? syntheticMemIssuer : pixelOfficeIssuer;
+  const scope: OAuthScope = mode === 'memory' ? 'memory' : 'office';
+  if (mode === 'office-custom') {
+    const typed = await vscode.window.showInputBox({
+      title: 'AutoDev: Self-hosted Pixel Office',
+      prompt: 'https address of the office. A local office can be http://127.0.0.1.',
+      placeHolder: 'https://office.example',
+      ignoreFocusOut: true,
+      validateInput: (value) => {
+        try {
+          issuerOrigin(value);
+          return undefined;
+        } catch (err) {
+          return err instanceof Error ? err.message : 'Enter an http(s) address.';
+        }
+      },
+    });
+    if (typed === undefined) { return; }
+    issuer = issuerOrigin(typed);
+  }
+  await startOAuthSignIn(context, scope, issuer, deps);
+}
+
+async function connectOfficeByUrl(context: vscode.ExtensionContext, deps: ConnectDeps): Promise<void> {
   const { log, onConnected } = deps;
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (!root) {
@@ -111,6 +201,11 @@ async function connectOffice(deps: ConnectDeps): Promise<void> {
           ConfigManager.syncProjectMcpServers(root);
           log('Re-enabled the pixel-office MCP server (was deprovisioned)');
         }
+        // A pasted invite is not an OAuth token. Drop the stored office secret
+        // so the next loop start does not write the old OAuth key back over it.
+        // Do not revoke: that key is the agent's own key.
+        await clearCurrentOfficeSecret(context, root);
+        protectCredentialCopies(root);
         // Re-read the just-written settings to name the office in the toast.
         const s = loadSettings();
         const slug = s.webhookSlug || 'office';

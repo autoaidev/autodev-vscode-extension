@@ -2,6 +2,14 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.394] — 2026-12-21
+
+### Security
+- **OAuth tokens stay in the workspace that connected.** Office and SyntheticMem secrets are keyed by the workspace folder, and Connect git-ignores every file the CLI writes a bearer into, including `.grok/`. Remove revokes a SyntheticMem key only when it is this workspace's own sign-in token.
+
+### Added
+- **One-click Connect for Pixel Office and SyntheticMem.** AutoDev: Connect signs in with the browser (OAuth 2.0 authorization code + PKCE, public client `autodev-vscode`, no client secret). Pixel Office (`scope=office`) stores the agent connection the same way a pasted invite link does. SyntheticMem (`scope=memory`) stores the agent key the same way the hosted-memory panel does. Pasting a setup URL or WebSocket URL is still there. Self-hosted offices use an https address (http only for 127.0.0.1). The redirect is the editor's own link (`vscode://`, `vscode-insiders://`, `cursor://`, or `windsurf://` `autoaidev.autoaidev/connect`), including a remote or web window, so the browser can return to the extension host. An editor whose scheme is not on that list uses `http://127.0.0.1:<port>/callback`.
+
 ## [1.0.393] — 2026-12-21
 
 ### Changed

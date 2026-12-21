@@ -201,9 +201,10 @@ export const mcpConfigHtml = `
       <span class="mcp-acc-chev">&#9656;</span>
     </div>
     <div class="mcp-acc-body">
-      <div class="mcp-help">Permanent, provenance-aware memory for your agent (<code style="font-size:11px">syntheticmem.com</code>). Paste a key, or grab a free 24h demo key — no signup. <a href="https://syntheticmem.com/app" target="_blank" style="color:var(--vscode-textLink-foreground)">Register for a permanent key →</a></div>
+      <div class="mcp-help">Permanent, provenance-aware memory for your agent (<code style="font-size:11px">syntheticmem.com</code>). Sign in, paste a key, or grab a free 24h demo key — no signup. <a href="https://syntheticmem.com/app" target="_blank" style="color:var(--vscode-textLink-foreground)">Register for a permanent key →</a></div>
       <div class="cfg-field"><label class="cfg-label">Agent key <small style="opacity:.6">(agt_…)</small></label><input class="cfg-input" id="mcpSynthmem_key" type="password" placeholder="agt_…"></div>
       <div class="mcp-card-actions" style="justify-content:space-between;gap:6px">
+        <button class="mcp-install-btn" id="mcpSynthmem_signInBtn" style="padding:4px 10px;font-size:11px">Sign in</button>
         <button class="mcp-install-btn" id="mcpSynthmem_demoBtn" style="padding:4px 10px;font-size:11px">Get a free 24h demo key</button>
         <button class="mcp-remove-btn" id="removeMcpSynthmemBtn">Remove</button>
       </div>
@@ -827,7 +828,7 @@ function _setSynthStatus(kind, msg){
 function _applySyntheticmem(){
   var key = _getVal('mcpSynthmem_key');
   if(!key){
-    _setSynthStatus('error', 'Paste an agt_ key or click "Get a free 24h demo key".');
+    _setSynthStatus('error', 'Sign in, paste an agt_ key, or click "Get a free 24h demo key".');
     var cb = document.getElementById('mcpSynthmem_enabled'); if(cb) cb.checked = false;
     _setAccDisabled('mcpAcc_syntheticmem', true);
     return;
@@ -900,6 +901,12 @@ function _bindMcpEvents(){
     smEn.addEventListener('change', function(){
       if(smEn.checked){ _applySyntheticmem(); }
       else { _setAccDisabled('mcpAcc_syntheticmem', true); _setSynthStatus('', 'Removing…'); vscode.postMessage({command:'disableSyntheticmem'}); }
+    });
+  }
+  const smSignIn = document.getElementById('mcpSynthmem_signInBtn');
+  if(smSignIn){
+    smSignIn.addEventListener('click', function(){
+      vscode.postMessage({command:'signInMemory'});
     });
   }
   const smDemo = document.getElementById('mcpSynthmem_demoBtn');

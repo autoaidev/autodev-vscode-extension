@@ -56,7 +56,11 @@ export function saveSettings(settings: AutodevSettings): void {
   // mcpServers is no longer stored in .autodev/settings.json — .mcp.json owns it.
   const { mcpServers: _drop, ...rest } = settings as AutodevSettings & { mcpServers?: unknown };
   void _drop;
-  fs.writeFileSync(file, JSON.stringify(rest, null, 2), 'utf8');
+  // settings.json holds the office connection key (wsUrl token + serverApiKey).
+  // Mode 0600 on create, and chmod so a later save does not leave an older
+  // file world-readable. .autodev/ is git-ignored by saveIgnoreEntries.
+  fs.writeFileSync(file, JSON.stringify(rest, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(file, 0o600); } catch { /* non-POSIX */ }
   saveIgnoreEntries(root, rest as AutodevSettings);
 }
 

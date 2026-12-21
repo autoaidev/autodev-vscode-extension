@@ -18,6 +18,7 @@ import { ProviderId, ProviderConfig, PROVIDERS } from 'autodev-cli/providers';
 import { LoopState } from 'autodev-cli/taskLoop';
 import { taskLoopRunner } from 'autodev-cli/taskLoop';
 import { loadSettings, saveSettings, AutodevSettings, getBuiltinProfiles } from './settings';
+import { clearMemoryOAuthSecret, disconnectSyntheticMem, injectMemoryTokenFromSecret, protectCredentialCopies } from './oauthConnect';
 import { keepExplicitMarker, noteResumeSessionChoice } from './settingsIntent';
 import { applyMcpSkills, applyAllSkills } from 'autodev-cli/protocolSections';
 import { Task, parseTodo, pruneTodoToArchive } from 'autodev-cli/todo';
@@ -146,6 +147,8 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'openSettings': void vscode.commands.executeCommand('autodev.openSettings'); break;
+        case 'signInOffice': void vscode.commands.executeCommand('autodev.connectOffice', 'office'); break;
+        case 'signInMemory': void vscode.commands.executeCommand('autodev.connectOffice', 'memory'); break;
         case 'openFile': {
           const filePath = msg.filePath as string;
           if (filePath) {
@@ -370,6 +373,10 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
             break;
           }
           try {
+            // A pasted key replaces any OAuth-minted secret so a later sync
+            // does not write the old bearer back. Remove revokes only when
+            // this workspace's own OAuth token is still the MCP bearer.
+            await clearMemoryOAuthSecret(this._context, root);
             const server = remoteServerSpec(entry, key);
             server._meta = { ...(server._meta || {}), catalogId: entry.id };
             const user = loadProjectUserMcp(root);
@@ -390,10 +397,16 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         case 'disableSyntheticmem': {
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
           if (!root) {break;}
-          removeProjectUserMcp(root, 'syntheticmem');
+          // Revoke the SyntheticMem key, then drop the local copy. Office
+          // agent keys are not revoked.
+          const removed = await disconnectSyntheticMem(this._context, root);
           this._syncAndPushMcp();
           this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: true, removed: true });
-          vscode.window.showInformationMessage('AutoDev: SyntheticMem memory server removed.');
+          if (removed.warning) {
+            vscode.window.showWarningMessage(`AutoDev: SyntheticMem was removed here, but the server key was not revoked — ${removed.warning}`);
+          } else {
+            vscode.window.showInformationMessage('AutoDev: SyntheticMem memory server removed.');
+          }
           break;
         }
         case 'fetchSyntheticmemDemoKey': {
@@ -809,10 +822,17 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
    * write path (custom JSON, Jira form, Email form, remove).
    */
   private _syncAndPushMcp(): void {
+    void this._syncAndPushMcpAsync();
+  }
+
+  private async _syncAndPushMcpAsync(): Promise<void> {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (root) {
+      try { await injectMemoryTokenFromSecret(this._context, root); }
+      catch (err) { vscode.window.showErrorMessage(`AutoDev: MCP sync failed: ${err}`); }
       try { ConfigManager.syncProjectMcpServers(root); }
       catch (err) { vscode.window.showErrorMessage(`AutoDev: MCP sync failed: ${err}`); }
+      protectCredentialCopies(root);
     }
     invalidateMcpInstallCache();
     this._push();
