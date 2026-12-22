@@ -34,9 +34,70 @@ export const BINDING_SETTING_KEYS: readonly string[] = [
   'agentId',
 ];
 
-/** MCP env names whose values are secrets: *_KEY, *_TOKEN, *PASSWORD*, *SECRET* (and a bare KEY/TOKEN). */
+// ── secret names: the same rules as the deployer ───────────────────────────
+// Port of agent-vm-deployer app/Services/Connectors/McpSecretNames.php
+// (isSecretKey, isCountField, hasTokenPrefix). Keep the tables in step.
+
+const EXACT_WORDS = ['token', 'tokens', 'secret', 'password', 'passwd', 'authorization', 'credential', 'credentials', 'bearer', 'key', 'auth', 'pat'];
+const EXACT_COMPOUND = /^(?:api[_-]?key|private[_-]?key)$/i;
+const SUBSTRINGS = /token|secret|password|passwd|authorization|api[_-]?key|credential|bearer|private[_-]?key|session[_-]?id|session[_-]?token|connection[_-]?string/i;
+const SECRET_LAST_SEGMENTS = ['key', 'keys', 'pass', 'pwd', 'passwd', 'pin', 'pat', 'cookie', 'cookies', 'dsn', 'auth', 'secret', 'secrets', 'token', 'tokens', 'password', 'credential', 'credentials'];
+const FILE_OR_PATH_SEGMENTS = ['file', 'path'];
+const NON_SECRET_KEY_NAMES = ['sortkey', 'primarykey', 'foreignkey', 'partitionkey', 'cachekey', 'groupkey', 'routingkey', 'idempotencykey', 'hashkey', 'rangekey', 'publickey'];
+const NON_SECRET_NAMES = ['apikeyhelper', 'awscredentialexport', 'awsauthrefresh', 'tokenurl', 'tokenizer'];
+const COUNT_SEGMENTS = ['max', 'min', 'limit', 'budget', 'count', 'length', 'size'];
+const TOKEN_COUNT_QUALIFIERS = ['prompt', 'completion', 'input', 'output', 'total', 'max'];
+const TOKEN_VALUE_PREFIXES = ['ghp_', 'gho_', 'ghs_', 'ghu_', 'ghr_', 'github_pat_', 'sk-', 'xoxb-', 'xoxp-', 'xoxa-', 'glpat-', 'AKIA'];
+
+function nameSegments(key: string): string[] {
+  const parts = key.split(/[-_.]+|(?<=[a-z0-9])(?=[A-Z])/).filter(Boolean).map((p) => p.toLowerCase());
+  return parts.length ? parts : [key.toLowerCase()];
+}
+
+function fold(key: string): string {
+  return key.replace(/[-_.]/g, '').toLowerCase();
+}
+
+/** A name whose value is a secret (env keys, header names, fields). Same as the deployer's isSecretKey. */
+export function isSecretKey(key: string): boolean {
+  const segments = nameSegments(key);
+  const last = segments[segments.length - 1];
+  if (segments.length > 1 && FILE_OR_PATH_SEGMENTS.includes(last)) { return false; }
+  const folded = fold(key);
+  if (folded.includes('pagetoken')) { return false; }
+  if (NON_SECRET_NAMES.includes(folded) || NON_SECRET_KEY_NAMES.includes(folded)) { return false; }
+  if (EXACT_WORDS.includes(key.toLowerCase()) || EXACT_COMPOUND.test(key) || SUBSTRINGS.test(key)) { return true; }
+  return SECRET_LAST_SEGMENTS.includes(last);
+}
+
+/** A number under this name is a count or a limit (`MAX_TOKENS`, `PASSWORD_MIN_LENGTH`), not a secret. */
+export function isCountField(key: string): boolean {
+  const segments = nameSegments(key);
+  if (segments.some((segment) => COUNT_SEGMENTS.includes(segment))) { return true; }
+  const n = segments.length;
+  return n > 1 && segments[n - 1] === 'tokens' && TOKEN_COUNT_QUALIFIERS.includes(segments[n - 2]);
+}
+
+/** A well-known credential by its value (`ghp_…`, `sk-…`, `AKIA…`), whatever its name. */
+export function hasTokenPrefix(value: string): boolean {
+  const v = value.trim();
+  return v.length >= 16 && !/\s/.test(v) && TOKEN_VALUE_PREFIXES.some((prefix) => v.startsWith(prefix));
+}
+
+/**
+ * The extension masks this MCP header or env value before the webview sees
+ * it. The same predicate decides, on save, which posted values are masks to
+ * resolve; every other value is saved exactly as posted.
+ */
+export function shouldMaskField(name: string, value: unknown): boolean {
+  if (typeof value !== 'string' || !value) { return false; }
+  if (isCountField(name) && /^\d+(\.\d+)?$/.test(value.trim())) { return false; }
+  return isSecretKey(name) || hasTokenPrefix(value);
+}
+
+/** @deprecated name kept for callers: env names use the deployer's rules now. */
 export function isSecretEnvName(name: string): boolean {
-  return /(^|_)(KEY|TOKEN)$/i.test(name) || /PASSWORD|PASSWD|SECRET/i.test(name);
+  return isSecretKey(name);
 }
 
 type Json = Record<string, unknown>;
@@ -144,7 +205,8 @@ export function planSettingsSave<T extends object>(saved: T, posted: object, opt
     if (!postedWsUrl.trim()) {
       if (prevBound) { binding = { kind: 'disconnect' }; }
     } else {
-      const value = (resolveSecretInput(postedWsUrl, prevWsUrl, isInviteUrl, 'wsUrl', 'The invite link') ?? '').trim();
+      // Only a field that showed the mask (a link was saved) can hold it.
+    const value = (prevWsUrl ? resolveSecretInput(postedWsUrl, prevWsUrl, isInviteUrl, 'wsUrl', 'The invite link') ?? '' : postedWsUrl).trim();
       if (value !== prevWsUrl) {
         if (!isInviteUrl(value)) {
           throw new MaskedInputError('wsUrl', 'That is not an office invite link (wss://…?token=…&endpoint=…). For a setup link, use Paste invite link on the Pixel Office card.');
@@ -172,14 +234,14 @@ export function maskMcpForWebview<T extends Record<string, unknown>>(entries: T)
     if (e.headers && typeof e.headers === 'object') {
       const masked: Json = {};
       for (const [header, value] of Object.entries(e.headers as Json)) {
-        masked[header] = header.toLowerCase() === 'authorization' ? maskHeaderValue(value) : value;
+        masked[header] = shouldMaskField(header, value) ? maskHeaderValue(value) : value;
       }
       e.headers = masked;
     }
     if (e.env && typeof e.env === 'object') {
       const masked: Json = {};
       for (const [key, value] of Object.entries(e.env as Json)) {
-        masked[key] = isSecretEnvName(key) && typeof value === 'string' && value ? MASKED_SECRET : value;
+        masked[key] = shouldMaskField(key, value) ? MASKED_SECRET : value;
       }
       e.env = masked;
     }
@@ -206,35 +268,75 @@ function resolveHeader(posted: string, saved: unknown, field: string, label: str
   return bearer ? `Bearer ${value}` : value;
 }
 
+function unmatched(field: string, label: string): MaskedInputError {
+  return new MaskedInputError(field, `${label} was hidden and could not be matched to its saved value. Paste it again.`);
+}
+
+/**
+ * One posted value for a field the extension may have masked.
+ * - The saved value was masked when sent (shouldMaskField): an exact mask is
+ *   the saved value, mask plus a new value keeps the new value, a broken mask
+ *   is refused.
+ * - It was not masked: the value is saved exactly as posted, bullets and all,
+ *   unless it carries the full mask (a masked value from another identity,
+ *   e.g. after a rename that could not be matched): refused, never dropped.
+ */
+function resolveField(
+  name: string,
+  posted: unknown,
+  saved: unknown,
+  field: string,
+  label: string,
+  resolveMasked: (value: string, savedValue: string) => string | undefined,
+): unknown {
+  if (typeof posted !== 'string') { return posted; }
+  const masked = shouldMaskField(name, saved);
+  if (!masked) {
+    if (posted.includes(MASKED_SECRET)) { throw unmatched(field, label); }
+    return posted;
+  }
+  if (!posted.includes(MASK_CHAR)) { return posted; }
+  return resolveMasked(posted, saved as string);
+}
+
 /**
  * Put saved values back where the webview posted a mask, keep a new value
- * typed or pasted next to a mask, and refuse (MaskedInputError) a mixed value
- * that is not valid. A masked value with nothing saved is dropped, never
- * written as the mask.
+ * typed or pasted next to a mask, refuse a mixed value that is not valid,
+ * and leave every value that was never masked exactly as posted.
+ * `renames` maps a server's posted name to the name it was sent under (a
+ * custom card renamed in the webview), so its secrets follow the rename.
  */
-export function restoreMaskedMcp<T extends Record<string, unknown>>(saved: Record<string, unknown>, incoming: T): T {
+export function restoreMaskedMcp<T extends Record<string, unknown>>(
+  saved: Record<string, unknown>,
+  incoming: T,
+  renames: Record<string, string> = {},
+): T {
   const out: Json = {};
   for (const [name, entry] of Object.entries(incoming)) {
     if (!entry || typeof entry !== 'object') { out[name] = entry; continue; }
+    const savedName = typeof renames[name] === 'string' && renames[name] ? renames[name] : name;
     const e = { ...(entry as Json) };
     if (e.headers && typeof e.headers === 'object') {
-      const savedHeaders = savedPart(saved, name, 'headers');
+      const savedHeaders = savedPart(saved, savedName, 'headers');
       const restored: Json = {};
       for (const [header, value] of Object.entries(e.headers as Json)) {
-        if (typeof value !== 'string' || !value.includes(MASK_CHAR)) { restored[header] = value; continue; }
-        const resolved = resolveHeader(value, savedHeaders?.[header], `${name}.headers.${header}`, `The ${header} header of ${name}`);
-        if (resolved) { restored[header] = resolved; }
+        const field = `${name}.headers.${header}`;
+        const label = `The ${header} header of ${name}`;
+        const resolved = resolveField(header, value, savedHeaders?.[header], field, label,
+          (v, savedValue) => resolveHeader(v, savedValue, field, label));
+        if (resolved !== undefined) { restored[header] = resolved; }
       }
       e.headers = restored;
     }
     if (e.env && typeof e.env === 'object') {
-      const savedEnv = savedPart(saved, name, 'env');
+      const savedEnv = savedPart(saved, savedName, 'env');
       const restored: Json = {};
       for (const [key, value] of Object.entries(e.env as Json)) {
-        if (typeof value !== 'string' || !value.includes(MASK_CHAR)) { restored[key] = value; continue; }
-        const previous = savedEnv?.[key];
-        const resolved = resolveSecretInput(value, typeof previous === 'string' ? previous : undefined, isEnvValue, `${name}.env.${key}`, `${key} of ${name}`);
-        if (resolved !== undefined && resolved !== '') { restored[key] = resolved; }
+        const field = `${name}.env.${key}`;
+        const label = `${key} of ${name}`;
+        const resolved = resolveField(key, value, savedEnv?.[key], field, label,
+          (v, savedValue) => resolveSecretInput(v, savedValue, isEnvValue, field, label));
+        if (resolved !== undefined) { restored[key] = resolved; }
       }
       e.env = restored;
     }

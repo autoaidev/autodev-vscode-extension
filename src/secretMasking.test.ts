@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import {
   isSecretEnvName,
+  isSecretKey,
+  shouldMaskField,
   MASKED_SECRET,
   MaskedInputError,
   maskMcpForWebview,
@@ -133,9 +135,8 @@ test('MCP Authorization header: pasted after the mask keeps the new bearer; a br
   const pasted = restoreMaskedMcp(saved, { remote: { type: 'http', url: 'https://x', headers: { Authorization: `Bearer ${MASKED_SECRET}${NEW_KEY}` } } });
   assert.equal((pasted.remote as { headers: Record<string, string> }).headers.Authorization === `Bearer ${NEW_KEY}`, true);
   rejects(() => restoreMaskedMcp(saved, { remote: { type: 'http', url: 'https://x', headers: { Authorization: `Bearer ${MASKED_SECRET}x` } } }), 'remote.headers.Authorization');
-  // A masked header with nothing saved is dropped, never written as the mask.
-  const orphan = restoreMaskedMcp({}, { other: { type: 'http', url: 'https://x', headers: { Authorization: `Bearer ${MASKED_SECRET}` } } });
-  assert.deepEqual((orphan.other as { headers: Record<string, string> }).headers, {});
+  // A masked header with nothing saved to match is refused ("paste it again"), never dropped or written as the mask.
+  rejects(() => restoreMaskedMcp({}, { other: { type: 'http', url: 'https://x', headers: { Authorization: `Bearer ${MASKED_SECRET}` } } }), 'other.headers.Authorization');
 });
 
 test('MCP env (Jira token, e-mail password, custom KEY=VALUE): pasted after the mask keeps the new value', () => {
@@ -147,4 +148,64 @@ test('MCP env (Jira token, e-mail password, custom KEY=VALUE): pasted after the 
   const env = restoreMaskedEnv({ MCP_EMAIL_SERVER_PASSWORD: KEY }, { MCP_EMAIL_SERVER_PASSWORD: MASKED_SECRET, MCP_EMAIL_SERVER_IMAP_HOST: 'imap.x' }, 'zerolib-email');
   assert.equal(env.MCP_EMAIL_SERVER_PASSWORD === KEY, true);
   assert.equal(env.MCP_EMAIL_SERVER_IMAP_HOST, 'imap.x');
+});
+
+// ── review round 3 ─────────────────────────────────────────────────────────
+
+test('a bullet in a value that was never masked is saved as is (Save All & Sync and the e-mail test)', () => {
+  const saved = {
+    srv: { type: 'http', url: 'https://x', headers: { Authorization: `Bearer ${KEY}`, 'X-Title': '• My agent' }, env: { PROMPT_PREFIX: '• ' } },
+  };
+  // The webview got these two unmasked and posts them back unchanged, next to the masked bearer.
+  const posted = maskMcpForWebview(saved);
+  assert.equal((posted.srv as { headers: Record<string, string> }).headers['X-Title'], '• My agent');
+  const back = restoreMaskedMcp(saved, posted) as typeof saved;
+  assert.equal(back.srv.headers['X-Title'], '• My agent');
+  assert.equal(back.srv.env.PROMPT_PREFIX, '• ');
+  assert.equal(back.srv.headers.Authorization === `Bearer ${KEY}`, true);
+  // A new bullet value typed into an ordinary field is kept too.
+  const typed = restoreMaskedMcp(saved, { srv: { ...posted.srv as object, env: { PROMPT_PREFIX: '•• ' } } }) as typeof saved;
+  assert.equal(typed.srv.env.PROMPT_PREFIX, '•• ');
+  // The e-mail test: an ordinary value with a bullet next to a masked password.
+  const env = restoreMaskedEnv({ MCP_EMAIL_SERVER_PASSWORD: KEY, MCP_EMAIL_SERVER_FULL_NAME: '• Ops' }, { MCP_EMAIL_SERVER_PASSWORD: MASKED_SECRET, MCP_EMAIL_SERVER_FULL_NAME: '• Ops' }, 'zerolib-email');
+  assert.equal(env.MCP_EMAIL_SERVER_FULL_NAME, '• Ops');
+  assert.equal(env.MCP_EMAIL_SERVER_PASSWORD === KEY, true);
+});
+
+test('renaming a custom server keeps its masked secrets (restored by the name it was sent under)', () => {
+  const saved = { srv: { command: 'node', args: ['s.js'], env: { API_KEY: KEY, DEBUG: '1' }, headers: { Authorization: `Bearer ${KEY}` } } };
+  const posted = maskMcpForWebview(saved) as Record<string, unknown>;
+  const renamed = { srv2: posted.srv };
+  const back = restoreMaskedMcp(saved, renamed, { srv2: 'srv' }) as Record<string, { env: Record<string, string>; headers: Record<string, string> }>;
+  assert.equal(back.srv2.env.API_KEY === KEY, true, 'the env secret was dropped on rename');
+  assert.equal(back.srv2.headers.Authorization === `Bearer ${KEY}`, true, 'the bearer was dropped on rename');
+  assert.equal(back.srv2.env.DEBUG, '1');
+  // Without the original name the secret cannot be matched: refuse, never drop it silently.
+  rejects(() => restoreMaskedMcp(saved, renamed), 'srv2.headers.Authorization');
+  rejects(() => restoreMaskedMcp({ srv: { command: 'node', env: { API_KEY: KEY } } }, { srv2: { command: 'node', env: { API_KEY: MASKED_SECRET } } }), 'srv2.env.API_KEY');
+  assert.throws(() => restoreMaskedMcp(saved, renamed), /Paste it again/);
+});
+
+test('secret names follow the deployer rules (McpSecretNames.php)', () => {
+  const secret = ['API_KEY', 'STRIPE_KEY', 'serviceAccountKey', 'JIRA_API_TOKEN', 'CONFLUENCE_API_TOKEN', 'MCP_EMAIL_SERVER_PASSWORD',
+    'CLIENT_SECRET', 'DB_PASS', 'MYSQL_PWD', 'GOOGLE_CREDENTIALS', 'SESSION_COOKIE', 'DATABASE_DSN', 'BASIC_AUTH', 'githubPat',
+    'KEY', 'TOKEN', 'PASSWD', 'Authorization', 'X-Api-Key', 'PRIVATE_KEY', 'SESSION_ID', 'CONNECTION_STRING'];
+  const visible = ['SORT_KEY', 'PRIMARY_KEY', 'PARTITION_KEY', 'CACHE_KEY', 'sortKey', 'PUBLIC_KEY', 'KEYBOARD_LAYOUT', 'AUTHOR',
+    'PATH', 'TOKEN_PATH', 'tokenFile', 'CREDENTIAL_PATH', 'page_token', 'NEXT_PAGE_TOKEN', 'TOKENIZER', 'TOKEN_URL', 'apiKeyHelper',
+    'JIRA_URL', 'MCP_EMAIL_SERVER_IMAP_PORT', 'X-Title', 'PROMPT_PREFIX', 'COMPASS', 'SPINNER'];
+  for (const name of secret) { assert.equal(isSecretKey(name), true, name); }
+  for (const name of visible) { assert.equal(isSecretKey(name), false, name); }
+  assert.equal(isSecretEnvName('DB_PASS'), true);
+  // A number under a count name stays visible; a string under it is still a secret.
+  assert.equal(shouldMaskField('MAX_TOKENS', '4096'), false);
+  assert.equal(shouldMaskField('PASSWORD_MIN_LENGTH', '12'), false);
+  assert.equal(shouldMaskField('MAX_TOKENS', 'abc-def'), true);
+  // A well-known credential is masked whatever its name.
+  assert.equal(shouldMaskField('DEBUG_HEADER', 'ghp_0123456789abcdefABCDEF'), true);
+  assert.equal(shouldMaskField('PACKAGE', 'sk-learn'), false);
+  assert.equal(shouldMaskField('API_KEY', ''), false);
+});
+
+test('invite link: with no saved link, a value with a bullet is just not an invite link', () => {
+  assert.throws(() => planSettingsSave({ loopInterval: 30 }, { wsUrl: '• wss://x' }, FORM), /not an office invite link/);
 });

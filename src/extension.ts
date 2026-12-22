@@ -114,9 +114,6 @@ export function activate(context: vscode.ExtensionContext): void {
       if (loopRoot) {
         try { await injectStoredTokens(context, loopRoot); }
         catch (err) { log(`Token inject failed: ${redactOAuthText(err instanceof Error ? err.message : String(err))}`); }
-        // The loop reads this binding now; the office card compares it with later switches.
-        const bound = loadSettings();
-        sidebar.noteLoopBinding(bound.serverBaseUrl, bound.webhookSlug);
       }
       const launcher = new VsProcessLauncher();
       void taskLoopRunner.start({

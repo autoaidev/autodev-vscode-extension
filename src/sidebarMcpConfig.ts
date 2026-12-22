@@ -546,6 +546,9 @@ function _renderOneCustomCard(name, entry){
   var envLines = Object.keys(entry.env || {}).map(function(k){ return k+'='+(entry.env[k]||''); }).join('\\n');
   var card = document.createElement('div');
   card.className = 'mcp-acc mcp-custom-card' + (enabled ? '' : ' disabled');
+  // The name the extension sent this server under: its masked secrets are
+  // restored by this identity even after a rename (saveMcpBulk renames).
+  card.setAttribute('data-orig-name', name);
   card.innerHTML =
     '<div class="mcp-acc-head" data-acc-custom="1">'
     + '<input type="checkbox"'+(enabled?' checked':'')+'>'
@@ -588,6 +591,18 @@ function _renderCustomCards(entries){
     container.appendChild(_renderOneCustomCard(name, entries[name]));
   });
   _updateCustomCount();
+}
+
+// { postedName: nameItWasSentUnder } for renamed custom cards.
+function _gatherCustomRenames(){
+  var out = {};
+  document.querySelectorAll('#mcpCustomCards .mcp-custom-card').forEach(function(card){
+    var orig = card.getAttribute('data-orig-name');
+    var nameInp = card.querySelector('.mcp-custom-name-inp');
+    var name = nameInp ? String(nameInp.value||'').trim() : '';
+    if(orig && name && name !== orig) out[name] = orig;
+  });
+  return out;
 }
 
 function _gatherCustomCards(){
@@ -886,7 +901,7 @@ function _bindMcpEvents(){
     try { entries = _gatherMcpEntries(); }
     catch(err){ setMcpStatus('error', String(err && err.message ? err.message : err)); return; }
     setMcpStatus('', 'Saving…');
-    vscode.postMessage({command:'saveMcpBulk', entries: entries});
+    vscode.postMessage({command:'saveMcpBulk', entries: entries, renames: _gatherCustomRenames()});
   }
 
   const jEn = document.getElementById('mcpJira_enabled');
@@ -984,6 +999,7 @@ function _bindMcpEvents(){
     const container = document.getElementById('mcpCustomCards');
     if(!container) return;
     const card = _renderOneCustomCard('new-mcp-server', {command:'uvx', args:[], env:{}});
+    card.removeAttribute('data-orig-name'); // a new server has no saved secrets
     card.classList.add('open');
     container.appendChild(card);
     _updateCustomCount();

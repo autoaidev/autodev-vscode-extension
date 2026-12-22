@@ -336,7 +336,14 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
             type?: string; url?: string; headers?: Record<string, string>;
           }>;
           try {
-            entries = restoreMaskedMcp(rootForMcp ? loadProjectUserMcp(rootForMcp) : {}, (msg.entries ?? {}) as typeof entries);
+            // A renamed custom card's secrets are looked up under the name it was sent under.
+            const renames: Record<string, string> = {};
+            if (msg.renames && typeof msg.renames === 'object') {
+              for (const [to, from] of Object.entries(msg.renames as Record<string, unknown>)) {
+                if (typeof from === 'string' && from) { renames[to] = from; }
+              }
+            }
+            entries = restoreMaskedMcp(rootForMcp ? loadProjectUserMcp(rootForMcp) : {}, (msg.entries ?? {}) as typeof entries, renames);
           } catch (err) {
             if (err instanceof MaskedInputError) {
               this._view?.webview.postMessage({ command: 'mcpFieldError', field: err.field, error: err.message });
@@ -692,7 +699,13 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     // A new Start reports its own WebSocket lines; a stopped loop has no socket.
     // "removed" stays after the loop stops so the card can say why; it only
     // counts while the binding is still that agent (connectionState wsDescribes).
-    if (previous === 'idle' && state !== 'idle') { this._ws = undefined; }
+    if (previous === 'idle' && state !== 'idle') {
+      this._ws = undefined;
+      // The loop just read its binding (editor Start after the token inject,
+      // the palette Restart, /restart, or the CLI's own restart): remember it.
+      const bound = loadSettings();
+      this._loopBinding = bound.serverBaseUrl && bound.webhookSlug ? { host: bound.serverBaseUrl, slug: bound.webhookSlug } : undefined;
+    }
     if (state === 'idle' && this._ws?.state !== 'removed') { this._ws = undefined; }
     if (state === 'idle') { this._loopBinding = undefined; }
     // Re-read TODO.md from disk so the sidebar always reflects the latest file
@@ -705,16 +718,6 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
    * Every task-loop log line passes through here (extension.ts). The loop does
    * not expose its socket, so its WebSocket lines are the live office status.
    */
-  /**
-   * The binding this window's loop read at Start (extension.ts, right after
-   * the token inject). "Restart to switch" can then show before the loop logs
-   * a WebSocket line, and for an HTTP-polling binding that never logs one.
-   */
-  noteLoopBinding(serverBaseUrl: string, webhookSlug: string): void {
-    this._loopBinding = serverBaseUrl && webhookSlug ? { host: serverBaseUrl, slug: webhookSlug } : undefined;
-    void this.refreshConnections();
-  }
-
   noteLoopLog(line: string): void {
     const event = classifyLoopLog(line);
     if (!event) { return; }
