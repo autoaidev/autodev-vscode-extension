@@ -764,7 +764,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
 
   /**
    * Passive MCP check (reads files, starts no server). The sign-in cards gain
-   * "Check MCP setup" only when this reports that a server will not start.
+   * "Check MCP setup" when a server will not start, or its connection timed out or failed.
    * One attempt per minute per folder; a file change forgets that and asks again.
    */
   private _requestMcpCheck(root: string): void {

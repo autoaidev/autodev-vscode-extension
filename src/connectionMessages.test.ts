@@ -310,6 +310,17 @@ test('Check MCP setup runs the doctor command and re-renders; a failure is redac
   assert.equal(await handleConnectionMessage({ command: 'checkMcpSetup' }, broken.deps), true);
   assert.equal(broken.notes.some(([kind, text]) => kind === 'error' && !text.includes('agt_abcdefghijklmnop')), true);
   assert.equal(broken.calls.includes('refresh'), true);
+  const body = '0123456789abcdef';
+  const msk = 'msk_' + body + body;
+  const token = 'tok' + body;
+  const memory = fake({
+    checkMcp: () => { throw new Error(`down ${msk} wss://mem.example/ws?token=${token}&endpoint=bob and &token=${token}`); },
+  });
+  await handleConnectionMessage({ command: 'checkMcpSetup' }, memory.deps);
+  const text = memory.notes.map(([, line]) => line).join('\n');
+  assert.equal(text.includes(msk), false, 'the notification kept an msk_ key');
+  assert.equal(text.includes(token), false, 'the notification kept a token query');
+  assert.equal(text.includes(body), false);
 });
 
 test('switch office: an agent stopped during the browser flow is not started again', async () => {

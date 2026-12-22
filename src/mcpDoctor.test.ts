@@ -11,12 +11,15 @@ import * as assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import {
   DOCTOR_TTL_MS,
+  MCP_DOCTOR_MIN_VERSION,
+  acceptPanelCommand,
   codeSpans,
   doctorView,
   forgetMcpDoctor,
   formatDoctorText,
   mcpCardFlags,
   mcpDoctorPanelHtml,
+  offerRepair,
   onMcpDoctorResult,
   reapMcpDoctors,
   repairedNote,
@@ -416,6 +419,335 @@ test('view and panel: Repair is one button, shell commands stay text, secrets an
   const checking = renderMcpDoctorBody({ workspace: '/work', phase: 'checking', summary: null });
   assert.match(checking, /Checking whether the MCP servers/);
   assert.equal(checking.includes('data-action'), false);
+});
+
+const KEY_BODY = '0123456789abcdef';
+/** Fake keys, built from fragments so the source never holds a whole credential. */
+const SECRET_SHAPES = [
+  'agt_' + KEY_BODY,
+  'pat_' + KEY_BODY,
+  'msk_' + KEY_BODY + KEY_BODY,
+  'msk_' + 'ab.cd-' + KEY_BODY,
+  'sk-' + KEY_BODY,
+  'ghp_' + KEY_BODY,
+  'gho_' + KEY_BODY,
+  'ghs_' + KEY_BODY,
+  'ghu_' + KEY_BODY,
+  'ghr_' + KEY_BODY,
+  'github_pat_' + KEY_BODY,
+];
+
+test('one redactor covers every secret shape on the panel, the channel, and the headline', () => {
+  const token = 'tok' + KEY_BODY;
+  const query = `wss://mem.example/socket?token=${token}&endpoint=bob`;
+  const amp = `hook&token=${token}`;
+  const blob = [...SECRET_SHAPES, query, amp].join(' ');
+  for (const shape of SECRET_SHAPES) {
+    assert.equal(scrubDoctorText(shape).includes(shape), false, shape);
+    assert.equal(scrubDoctorText(`see ${shape} now`).includes(KEY_BODY), false, shape);
+  }
+  assert.equal(scrubDoctorText(query).includes(token), false, 'token query');
+  assert.equal(scrubDoctorText(amp).includes(token), false, '&token=');
+  assert.equal(scrubDoctorText('package sk-learn stays'), 'package sk-learn stays');
+  assert.equal(scrubDoctorText('package sk-learn.'), 'package sk-learn.');
+  assert.equal(scrubDoctorText('see sk-learn, please'), 'see sk-learn, please');
+  assert.equal(scrubDoctorText('sk-learn_ and sk-learn-'), 'sk-learn_ and sk-learn-');
+  assert.equal(scrubDoctorText('sk-abcdef.').includes('abcdef'), false);
+
+  const leaked = summarizeDoctorReport({ error: blob });
+  assert.equal(leaked.ok, false);
+  if (!leaked.ok) {
+    for (const shape of SECRET_SHAPES) { assert.equal(leaked.error.includes(shape), false, shape); }
+    assert.equal(leaked.error.includes(token), false);
+  }
+  const dirty = summarizeDoctorReport({
+    status: 'error',
+    entries: [{
+      name: 'pixel-office-' + SECRET_SHAPES[2],
+      findings: [{ status: 'error', reason: blob, command: `curl '${query}'`, repairable: true }],
+    }],
+  }, 5);
+  assert.equal(dirty.ok, true);
+  if (!dirty.ok) { return; }
+  const view = doctorView(dirty, { quiet: false });
+  const panel = renderMcpDoctorBody({ workspace: `/work/${SECRET_SHAPES[2]}`, phase: 'ready', summary: dirty });
+  const channel = formatDoctorText(dirty, `/work/${SECRET_SHAPES[2]}`);
+  const shown = `${view?.headline ?? ''}\n${panel}\n${channel}`;
+  for (const shape of SECRET_SHAPES) { assert.equal(shown.includes(shape), false, shape); }
+  assert.equal(shown.includes(token), false, 'token reached a doctor surface');
+  assert.equal(shown.includes(KEY_BODY), false, 'a key fragment reached a doctor surface');
+});
+
+test('card flags: connection timeouts and Claude per-server records, not every warning', () => {
+  const now = Date.parse('2026-12-22T12:00:00Z');
+  const recent = new Date(now - 60_000).toISOString();
+  const stale = new Date(now - 4 * 24 * 60 * 60 * 1000).toISOString();
+  const timeout = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-alice',
+      findings: [{ status: 'warn', reason: 'Claude Code gave it 10s (CONNECT_TIMEOUT, 4 of the last 5 starts).' }],
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(timeout), { office: true, memory: false });
+  const memory = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'syntheticmem',
+      findings: [{ status: 'warn', reason: 'connection failed: ECONNREFUSED' }],
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(memory), { office: false, memory: true });
+  const oldCli = summarizeDoctorReport({
+    status: 'warn',
+    findings: [{ status: 'warn', reason: 'An older autodev-cli 1.6.0 is on PATH' }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(oldCli), { office: false, memory: false });
+
+  const fromClaude = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-bob',
+      findings: [{ status: 'warn', reason: 'An older autodev-cli 1.6.0 is on PATH' }],
+      claude: { last: 'timeout', timeouts: 3, attempts: 4, lastTimeoutAt: recent },
+    }],
+  }, now);
+  assert.equal(fromClaude.ok && fromClaude.connections?.[0].last, 'timeout');
+  assert.deepEqual(mcpCardFlags(fromClaude), { office: true, memory: false });
+  const failed = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'syntheticmem',
+      findings: [],
+      claude: { last: 'failed', timeouts: 0, lastError: 'connect failed', lastAt: recent },
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(failed), { office: false, memory: true });
+  const recovered = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-alice',
+      findings: [],
+      claude: { last: 'connected', timeouts: 4, lastTimeoutAt: recent },
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(recovered), { office: false, memory: false });
+  // The bundled doctor still emits this warn after a later successful start.
+  const recoveredWarn = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-alice',
+      findings: [{
+        status: 'warn',
+        reason: 'Claude Code gave “pixel-office-alice” 10s to start and it didn\'t answer in time (CONNECT_TIMEOUT, 2026-12-22 11:00 UTC; 2 of the last 4 starts). The machine was busy or npx was slow. Its latest start connected (in 2s).',
+      }],
+      claude: { last: 'connected', timeouts: 2, lastTimeoutAt: recent },
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(recoveredWarn), { office: false, memory: false });
+  const setting = summarizeDoctorReport({
+    status: 'warn',
+    findings: [{
+      status: 'warn',
+      reason: '.claude/settings.json sets MCP_TIMEOUT, but Claude Code ignores it there (it reads it only from ~/.claude/settings.json or the environment), so the timeout is 30s.',
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(setting), { office: false, memory: false });
+  // A top-level warn has no server field. A connected record keeps the link off,
+  // and a sentence that names Pixel Office does not light the memory card.
+  const topLevelRecovered = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-alice',
+      findings: [],
+      claude: { last: 'connected', timeouts: 2, lastTimeoutAt: recent },
+    }],
+    findings: [{ status: 'warn', reason: 'CONNECT_TIMEOUT on the latest start' }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(topLevelRecovered), { office: false, memory: false });
+  const namedTopLevel = summarizeDoctorReport({
+    status: 'warn',
+    findings: [{
+      status: 'warn',
+      reason: 'Claude Code gave “pixel-office-bob” 10s to start and it didn\'t answer in time (CONNECT_TIMEOUT, 2026-12-22 11:00 UTC; 2 of the last 4 starts).',
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(namedTopLevel), { office: true, memory: false });
+  const old = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-alice',
+      findings: [],
+      claude: { last: 'timeout', timeouts: 2, lastTimeoutAt: stale },
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(old), { office: false, memory: false });
+  const numericStale = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-alice',
+      findings: [],
+      claude: { last: 'timeout', timeouts: 2, lastTimeoutAt: now - 4 * 24 * 60 * 60 * 1000 },
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(numericStale), { office: false, memory: false });
+  const numericRecent = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-alice',
+      findings: [],
+      claude: { last: 'timeout', timeouts: 2, lastTimeoutAt: now - 60_000 },
+    }],
+  }, now);
+  assert.deepEqual(mcpCardFlags(numericRecent), { office: true, memory: false });
+});
+
+test('repair notes a copy the CLI left in place, and does not claim a reload when nothing was deleted', () => {
+  const summary = summarizeDoctorReport({
+    status: 'warn',
+    entries: [],
+    repaired: [],
+    repairSkipped: [{ dir: '/cache/one', reason: 'in use by process 42; try again later' }],
+  });
+  assert.equal(summary.ok && summary.skipped, 1);
+  const note = repairedNote(summary);
+  assert.match(note, /in use by process 42/);
+  assert.equal(note.includes('Nothing needed deleting'), false);
+  assert.equal(note.includes('Reload'), false);
+  const none = repairedNote({ ok: true, status: 'warn', problems: [], repairable: false, checked: 0, checkedAt: 1, repaired: 0 });
+  assert.match(none, /Nothing needed deleting/);
+  assert.equal(none.includes('Reload'), false);
+  const deleted = repairedNote({ ok: true, status: 'ok', problems: [], repairable: false, checked: 1, checkedAt: 1, repaired: 1 });
+  assert.match(deleted, /Reload the window/);
+});
+
+test('lines before the JSON are ignored, including a brace on an earlier line', async () => {
+  const calls: Call[] = [];
+  const noisy = await runMcpDoctor(dir, { force: true }, deps(fakeExec([
+    { stdout: 'npm warn config {x}\n' + JSON.stringify(OK_REPORT) + '\n' },
+  ], calls)));
+  assert.equal(noisy.ok && noisy.status, 'ok');
+  const pretty = JSON.stringify({ ...OK_REPORT, entries: [{ name: 'memory', findings: [] }] }, null, 2);
+  const spaced = await runMcpDoctor(dir, { force: true }, deps(fakeExec([
+    { stdout: 'npm warn config {x}\n' + pretty + '\n' },
+  ], calls)));
+  assert.equal(spaced.ok && spaced.checked, 1);
+});
+
+test('a PATH CLI older than mcp doctor is not spawned again; unknown option falls back once', async () => {
+  assert.equal(MCP_DOCTOR_MIN_VERSION, '1.10.21');
+  const calls: Call[] = [];
+  let runs = 0;
+  let mtime = 1;
+  const exec = fakeExec([
+    { stdout: '1.4.139\n' },
+    { stdout: '1.10.20\n' },
+    { stdout: MCP_DOCTOR_MIN_VERSION + '\n' },
+    { stderr: "error: unknown option '--json'\n", err: Object.assign(new Error('old'), { code: 1 }) },
+    { stdout: '1.4.139\n' },
+  ], calls);
+  const d = deps(exec, {
+    resolve: () => ({ cmd: '/usr/bin/autodev', prefix: [], via: 'path' as const }),
+    inProcessFallback: true,
+    inProcess: async () => { runs += 1; return REPORT; },
+    statMtime: () => mtime,
+  });
+  const old = await runMcpDoctor(dir, { force: true }, d);
+  assert.equal(old.ok && old.status, 'error');
+  assert.equal(runs, 1);
+  assert.deepEqual(calls.map((c) => c.args[0]), ['--version'], 'the old CLI was not asked to doctor');
+  const again = await runMcpDoctor(dir, { force: true }, d);
+  assert.equal(again.ok && again.status, 'error');
+  assert.equal(calls.length, 1, 'same path and version is not spawned again');
+  assert.equal(runs, 2);
+
+  mtime = 2;
+  const almost = await runMcpDoctor(dir, { force: true }, d);
+  assert.equal(almost.ok, true);
+  assert.equal(calls.length, 2, '1.10.20 has mcp but not the doctor, so it is still not spawned');
+  assert.equal(calls[1].args[0], '--version');
+
+  mtime = 3;
+  const lied = await runMcpDoctor(dir, { force: true }, d);
+  assert.equal(lied.ok && lied.status, 'error');
+  assert.equal(runs, 4);
+  assert.equal(calls.length, 4, 'a new-enough version is tried once');
+  assert.ok(calls[3].args.includes('doctor'));
+  assert.ok(calls[3].args.includes('--json'));
+  const cached = await runMcpDoctor(dir, { force: true }, d);
+  assert.equal(cached.ok, true);
+  assert.equal(calls.length, 4, 'unknown option is cached for that path and version');
+  assert.equal(runs, 5);
+
+  mtime = 4;
+  await runMcpDoctor(dir, { force: true }, d);
+  assert.equal(calls.length, 5);
+  assert.equal(calls[4].args[0], '--version');
+  assert.equal(runs, 6, 'a replaced binary is read again, and an old version still skips doctor');
+});
+
+test('unknown command from a PATH CLI is no doctor, and the repair dialog does not hold the panel busy', async () => {
+  const calls: Call[] = [];
+  let runs = 0;
+  const summary = await runMcpDoctor(dir, { force: true }, deps(fakeExec([
+    { stdout: 'not a version\n' },
+    { stdout: "error: unknown command 'doctor'\n", err: Object.assign(new Error('x'), { code: 1 }) },
+  ], calls), {
+    resolve: () => ({ cmd: '/opt/autodev', prefix: [], via: 'path' as const }),
+    inProcessFallback: true,
+    inProcess: async () => { runs += 1; return OK_REPORT; },
+    statMtime: () => 7,
+  }));
+  assert.equal(summary.ok && summary.status, 'ok');
+  assert.equal(runs, 1);
+  assert.equal(calls.length, 2);
+  await runMcpDoctor(dir, { force: true }, deps(fakeExec([], calls), {
+    resolve: () => ({ cmd: '/opt/autodev', prefix: [], via: 'path' as const }),
+    inProcessFallback: true,
+    inProcess: async () => { runs += 1; return OK_REPORT; },
+    statMtime: () => 7,
+  }));
+  assert.equal(calls.length, 2, 'the PATH CLI is not spawned on the next check');
+  assert.equal(runs, 2);
+
+  const repairable = summarizeDoctorReport(REPORT, 1);
+  let repairs = 0;
+  let busy = false;
+  let release: (answer: string | undefined) => void = () => {};
+  const pending = offerRepair({
+    summary: repairable,
+    ask: (headline, options) => {
+      assert.equal(options.modal, true);
+      assert.equal(busy, false, 'the panel was busy while the dialog was open');
+      assert.equal(headline.includes(KEY_BODY), false);
+      return new Promise((resolve) => { release = resolve; });
+    },
+    busy: () => busy,
+    sameFolder: () => true,
+    repair: async () => { repairs += 1; },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(repairs, 0);
+  // Check again while the dialog is open: the panel is not stuck.
+  busy = true;
+  release('Repair');
+  await pending;
+  assert.equal(repairs, 0, 'a busy panel means the click already started the work');
+
+  busy = false;
+  await offerRepair({
+    summary: repairable,
+    ask: async (_headline, options) => { assert.equal(options.modal, true); return 'Repair'; },
+    busy: () => busy,
+    sameFolder: () => true,
+    repair: async () => { repairs += 1; },
+  });
+  assert.equal(repairs, 1);
+  assert.equal(acceptPanelCommand('repair', repairable), 'repair');
+  assert.equal(acceptPanelCommand('repair', summarizeDoctorReport(OK_REPORT)), null);
+  assert.equal(acceptPanelCommand('repair', null), null);
+  assert.equal(acceptPanelCommand('recheck', null), 'recheck');
+  assert.equal(acceptPanelCommand('rm', repairable), null);
 });
 
 test('a finished check notifies the sidebar once', async () => {

@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 import { PROJECT_GITIGNORE_ENTRIES } from 'autodev-cli/core/projectGitignore';
+import { redactSecrets } from './redactSecrets';
 
 // ---------------------------------------------------------------------------
 // AutoDev public OAuth client (VS Code extension).
@@ -761,14 +762,9 @@ function oauthErrorMessage(error: string, _description: string | undefined): str
   return `Sign-in failed (${code}).`;
 }
 
+/** Single line, secrets removed. Same redactor as the MCP doctor. */
 export function redactOAuthText(text: string): string {
-  return text
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, '$1?<redacted>')
-    .replace(/(wss?:\/\/[^\s?]+)\?[^\s]*/gi, '$1?<redacted>')
-    .replace(/\b(code|access_token|code_verifier|refresh_token|token)["']?\s*[:=]\s*["']?[^\s&"',}]+/gi, '$1=<redacted>')
-    .replace(/\bBearer\s+\S+/gi, 'Bearer <redacted>')
-    .replace(/\b(agt|pat)_[A-Za-z0-9]+/g, '$1_<redacted>');
+  return redactSecrets(text.replace(/[\r\n]+/g, ' '));
 }
 
 /** Single-line label safe to put in a toast or the output channel. */

@@ -7,10 +7,14 @@
 //   1. AUTODEV_CLI_JS, when that file exists (an explicit override)
 //   2. the autodev-cli package this extension already imports
 //      (node_modules/autodev-cli, or the sibling checkout), run with node
-//   3. `autodev` on disk via detectBinPath — the sidebar's binary resolver
+//   3. in a published VSIX there is no bundled file. The in-process doctor
+//      is the CLI this extension was built with, and it is preferred.
+//      `autodev` on PATH is spawned only when its version is new enough
+//      (1.10.21+). An older PATH CLI is not spawned. One that answers
+//      "unknown option" or "unknown command" is remembered for that path
+//      and version, so the passive check does not start it again.
 //   4. the bundled `autodev-cli/mcp-doctor` module in this process, when no
-//      file is on disk (a published VSIX has no autodev.js) or the file that
-//      was found is too old to have the command
+//      usable CLI file was chosen
 //
 // The doctor runs in a child when a CLI file exists, so its probes are not
 // the extension host's. This module owns the timeout and kills that child
@@ -32,6 +36,7 @@ import {
   runMcpDoctor as runBundledMcpDoctor,
 } from 'autodev-cli/mcp-doctor';
 import { detectBinPath } from './binDetect';
+import { redactSecrets } from './redactSecrets';
 
 export type DoctorStatus = 'ok' | 'warn' | 'error';
 
@@ -47,8 +52,31 @@ export interface DoctorProblem {
   repairable?: boolean;
 }
 
+/** Claude's per-server connection record (`entries[].claude`). */
+export interface DoctorServerConnection {
+  server: string;
+  /** `connected`, `timeout`, `failed`, or `unknown`. */
+  last: string;
+  timeouts: number;
+  failed: boolean;
+  lastTimeoutAt?: string;
+  lastAt?: string;
+}
+
 export type DoctorSummary =
-  | { ok: true; status: DoctorStatus; problems: DoctorProblem[]; repairable: boolean; checked: number; checkedAt: number; repaired?: number }
+  | {
+    ok: true;
+    status: DoctorStatus;
+    problems: DoctorProblem[];
+    repairable: boolean;
+    checked: number;
+    checkedAt: number;
+    repaired?: number;
+    /** Copies `--repair` left in place (in use, or still being written). */
+    skipped?: number;
+    skippedReasons?: string[];
+    connections?: DoctorServerConnection[];
+  }
   | { ok: false; unavailable?: boolean; error: string; checkedAt?: number };
 
 export interface DoctorRunOptions {
@@ -86,6 +114,8 @@ export interface DoctorDeps {
   timeoutMs?: number;
   /** Extension install directory, for the bundled autodev-cli package. */
   extensionPath?: string;
+  /** mtime of a PATH CLI, so "no doctor" is cached per path and version. */
+  statMtime?: (p: string) => number;
   platform?: NodeJS.Platform;
   homedir?: string;
   env?: NodeJS.ProcessEnv;
@@ -95,11 +125,9 @@ export interface DoctorDeps {
 
 type Finding = { status?: unknown; reason?: unknown; fix?: unknown; command?: unknown; repairable?: unknown };
 
-const SECRET_SHAPE = /(?:agt_|pat_|sk-|ghp_|gho_|ghs_|ghu_|ghr_|github_pat_|xox[abp]-|glpat-|AKIA)[A-Za-z0-9._-]{6,}|Bearer\s+\S+/gi;
-
 /** Replace token-shaped substrings. The doctor already masks its JSON; this covers a crash log. */
 export function scrubDoctorText(text: string): string {
-  return text.replace(SECRET_SHAPE, '***');
+  return redactSecrets(text);
 }
 
 function asProblem(f: Finding, server?: string): DoctorProblem | null {
@@ -118,20 +146,23 @@ function asProblem(f: Finding, server?: string): DoctorProblem | null {
 
 /** The CLI's JSON report → what the UI shows. Problems first, errors before warnings. */
 export function summarizeDoctorReport(report: unknown, now = Date.now()): DoctorSummary {
-  const r = report as { status?: unknown; entries?: unknown; findings?: unknown; repaired?: unknown; error?: unknown } | null;
+  const r = report as { status?: unknown; entries?: unknown; findings?: unknown; repaired?: unknown; repairSkipped?: unknown; error?: unknown } | null;
   if (!r || typeof r !== 'object') { return { ok: false, error: 'The MCP check gave no answer.' }; }
   if (typeof r.error === 'string') { return { ok: false, error: scrubDoctorText(r.error).slice(0, 300) }; }
   if (r.status !== 'ok' && r.status !== 'warn' && r.status !== 'error') {
     return { ok: false, error: 'The MCP check gave an answer this extension does not understand.' };
   }
   const problems: DoctorProblem[] = [];
-  const entries = Array.isArray(r.entries) ? r.entries as Array<{ name?: unknown; findings?: unknown }> : [];
+  const connections: DoctorServerConnection[] = [];
+  const entries = Array.isArray(r.entries) ? r.entries as Array<{ name?: unknown; findings?: unknown; claude?: unknown }> : [];
   for (const entry of entries) {
     const name = typeof entry.name === 'string' ? entry.name : undefined;
     for (const finding of Array.isArray(entry.findings) ? entry.findings as Finding[] : []) {
       const problem = asProblem(finding, name);
       if (problem) { problems.push(problem); }
     }
+    const connection = asConnection(entry);
+    if (connection) { connections.push(connection); }
   }
   for (const finding of Array.isArray(r.findings) ? r.findings as Finding[] : []) {
     const problem = asProblem(finding);
@@ -139,6 +170,8 @@ export function summarizeDoctorReport(report: unknown, now = Date.now()): Doctor
   }
   problems.sort((a, b) => (a.status === b.status ? 0 : a.status === 'error' ? -1 : 1));
   const repaired = Array.isArray(r.repaired) ? r.repaired.length : undefined;
+  const skippedReasons = repairSkipReasons(r);
+  const skipped = skippedReasons ? skippedReasons.length : undefined;
   return {
     ok: true,
     status: r.status,
@@ -147,29 +180,173 @@ export function summarizeDoctorReport(report: unknown, now = Date.now()): Doctor
     checked: entries.length,
     checkedAt: now,
     ...(repaired !== undefined ? { repaired } : {}),
+    ...(skipped !== undefined ? { skipped, ...(skippedReasons?.length ? { skippedReasons } : {}) } : {}),
+    ...(connections.length ? { connections } : {}),
   };
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+/** `entries[].claude` from the CLI. Dropped fields here never reach the card. */
+function asConnection(entry: { name?: unknown; claude?: unknown }): DoctorServerConnection | null {
+  const claude = entry.claude;
+  if (!claude || typeof claude !== 'object') { return null; }
+  const server = asString(entry.name);
+  if (!server) { return null; }
+  const c = claude as { last?: unknown; lastTimeoutAt?: unknown; lastAt?: unknown; timeouts?: unknown; lastError?: unknown };
+  const last = asString(c.last) ?? 'unknown';
+  const timeouts = typeof c.timeouts === 'number' && Number.isFinite(c.timeouts) ? c.timeouts : 0;
+  const lastTimeoutAt = asString(c.lastTimeoutAt) ?? (typeof c.lastTimeoutAt === 'number' ? String(c.lastTimeoutAt) : undefined);
+  const lastAt = asString(c.lastAt);
+  const failed = last === 'failed' || typeof c.lastError === 'string';
+  if (last === 'unknown' && timeouts <= 0 && !failed && !lastTimeoutAt) { return null; }
+  return {
+    server: scrubDoctorText(server),
+    last: scrubDoctorText(last),
+    timeouts,
+    failed,
+    ...(lastTimeoutAt ? { lastTimeoutAt: scrubDoctorText(lastTimeoutAt) } : {}),
+    ...(lastAt ? { lastAt: scrubDoctorText(lastAt) } : {}),
+  };
+}
+
+function repairSkipReasons(report: { repairSkipped?: unknown }): string[] | undefined {
+  if (!Array.isArray(report.repairSkipped)) { return undefined; }
+  const reasons: string[] = [];
+  for (const item of report.repairSkipped) {
+    const reason = typeof item === 'string'
+      ? item
+      : item && typeof item === 'object' && typeof (item as { reason?: unknown }).reason === 'string'
+        ? (item as { reason: string }).reason
+        : '';
+    const clean = scrubDoctorText(reason).replace(/\s+/g, ' ').trim();
+    if (clean) { reasons.push(clean.slice(0, 200)); }
+  }
+  return reasons;
+}
+
+/**
+ * A warning that the server did not connect (Claude's CONNECT_TIMEOUT is one).
+ * A settings hint that merely names MCP_TIMEOUT is not a failed connection.
+ * A start that already connected ("latest start connected") is not either.
+ */
+function isConnectFailure(reason: string): boolean {
+  if (/latest start connected/i.test(reason)) { return false; }
+  // "timed out" needs a space, so a settings sentence ("the timeout is 30s",
+  // "sets MCP_TIMEOUT") is not a failed connection. CONNECT_TIMEOUT still is.
+  return /CONNECT_TIMEOUT|ETIMEDOUT|timed?\s+out|econnrefused|econnreset|enotfound|could not connect|cannot connect|failed to connect|connection\s+timeout|connection (?:failed|refused|reset)/i.test(reason);
+}
+
+/** Claude keeps a timeout that is still inside this window. Match the CLI. */
+const CONNECT_RECENT_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** ISO, or epoch milliseconds (the report may pass the stamp as a number). */
+function stampMs(iso: string | undefined): number | undefined {
+  if (!iso) { return undefined; }
+  const parsed = Date.parse(iso);
+  if (Number.isFinite(parsed)) { return parsed; }
+  if (/^\d{12,16}$/.test(iso)) {
+    const ms = Number(iso);
+    if (Number.isFinite(ms)) { return ms; }
+  }
+  return undefined;
+}
+
+function isRecentStamp(iso: string | undefined, now: number): boolean {
+  if (!iso) { return true; }
+  const at = stampMs(iso);
+  if (at === undefined) { return true; }
+  return now - at <= CONNECT_RECENT_MS;
+}
+
+/**
+ * `entries[].claude`: the latest start did not connect, and a timeout or
+ * failure is recent. A server that connected afterwards does not count.
+ */
+function connectionNeedsLink(conn: DoctorServerConnection, now: number): boolean {
+  if (conn.last === 'connected') { return false; }
+  const timeoutRecent = conn.timeouts > 0 && isRecentStamp(conn.lastTimeoutAt, now);
+  const failedRecent = (conn.failed || conn.last === 'failed') && isRecentStamp(conn.lastAt ?? conn.lastTimeoutAt, now);
+  const timedOut = conn.last === 'timeout' && isRecentStamp(conn.lastTimeoutAt, now);
+  return timeoutRecent || failedRecent || timedOut;
+}
+
+function flagServer(name: string, flags: { office: boolean; memory: boolean; other: boolean }): void {
+  const folded = name.toLowerCase();
+  if (!folded) { flags.office = true; flags.memory = true; return; }
+  if (folded.includes('pixel-office')) { flags.office = true; }
+  else if (folded.includes('synthetic') || folded.includes('synthmem')) { flags.memory = true; }
+  else { flags.other = true; }
+}
+
+/** Which card a server name, or a warning that quotes that name, belongs to. */
+function serverFamily(text: string): 'office' | 'memory' | '' {
+  const folded = text.toLowerCase();
+  if (folded.includes('pixel-office')) { return 'office'; }
+  if (folded.includes('synthetic') || folded.includes('synthmem')) { return 'memory'; }
+  return '';
+}
+
+/**
+ * A top-level warning has no server field; the name is only in the sentence.
+ * If every record we have for that server already connected, the warning is
+ * the recovered start and the link stays off.
+ */
+function unnamedConnectStillDown(
+  reason: string,
+  connections: DoctorServerConnection[],
+  now: number,
+): 'office' | 'memory' | 'both' | 'none' {
+  const family = serverFamily(reason);
+  const same = family
+    ? connections.filter((c) => serverFamily(c.server) === family)
+    : connections;
+  if (same.length > 0 && same.every((c) => c.last === 'connected')) { return 'none'; }
+  if (family === 'office' || family === 'memory') { return family; }
+  if (same.some((c) => connectionNeedsLink(c, now))) { return 'none'; }
+  return 'both';
 }
 
 /**
  * Which sign-in card should offer "Check MCP setup".
  * An error with no server name is the machine (node, a global autodev) and blocks both.
  * Any other error still shows on the Pixel Office card, the one that is always visible.
+ * A connection timeout or failure reported as a warning does too, including
+ * Claude's per-server record (`entries[].claude`) when the latest start did not connect.
  */
 export function mcpCardFlags(summary: DoctorSummary | null): { office: boolean; memory: boolean } {
-  if (!summary?.ok || summary.status !== 'error') { return { office: false, memory: false }; }
-  let office = false;
-  let memory = false;
-  let other = false;
+  if (!summary?.ok || summary.status === 'ok') { return { office: false, memory: false }; }
+  const flags = { office: false, memory: false, other: false };
+  const now = summary.checkedAt;
+  const connections = summary.connections ?? [];
+  const connected = new Set(connections.filter((c) => c.last === 'connected').map((c) => c.server));
   for (const problem of summary.problems) {
-    if (problem.status !== 'error') { continue; }
-    const name = (problem.server ?? '').toLowerCase();
-    if (!name) { office = true; memory = true; continue; }
-    if (name.includes('pixel-office')) { office = true; }
-    else if (name.includes('synthetic') || name.includes('synthmem')) { memory = true; }
-    else { other = true; }
+    const connectWarn = problem.status === 'warn' && isConnectFailure(problem.reason);
+    if (problem.status !== 'error' && !connectWarn) { continue; }
+    // The CLI still warns after a later successful start. That server is up.
+    if (connectWarn && problem.server && connected.has(problem.server)) { continue; }
+    if (connectWarn && !problem.server) {
+      const which = unnamedConnectStillDown(problem.reason, connections, now);
+      if (which === 'office') { flags.office = true; }
+      else if (which === 'memory') { flags.memory = true; }
+      else if (which === 'both') { flags.office = true; flags.memory = true; }
+      continue;
+    }
+    flagServer(problem.server ?? '', flags);
   }
-  if (!office && !memory && (other || summary.problems.length === 0)) { office = true; }
-  return { office, memory };
+  for (const conn of summary.connections ?? []) {
+    if (!connectionNeedsLink(conn, now)) { continue; }
+    flagServer(conn.server, flags);
+  }
+  // An error about some other server, or an error with no detail, still shows
+  // on the Pixel Office card. A warning that is not a connection failure does not.
+  if (!flags.office && !flags.memory && flags.other) { flags.office = true; }
+  if (!flags.office && !flags.memory && !flags.other && summary.status === 'error' && summary.problems.length === 0) {
+    flags.office = true;
+  }
+  return { office: flags.office, memory: flags.memory };
 }
 
 export interface DoctorView {
@@ -191,14 +368,14 @@ export function doctorView(summary: DoctorSummary | null, o: { quiet: boolean; m
     const headline = summary.unavailable
       ? 'This AutoDev install cannot check the MCP setup yet.'
       : `The MCP check did not finish: ${summary.error}`;
-    return { tone: 'warn', headline, items: [], more: 0, canRepair: false };
+    return { tone: 'warn', headline: scrubDoctorText(headline), items: [], more: 0, canRepair: false };
   }
   if (summary.status === 'ok' || summary.problems.length === 0) {
     if (o.quiet) { return null; }
     const headline = summary.checked
       ? `The MCP servers here will start (${summary.checked} checked).`
       : 'No AutoDev or npx MCP servers to check here.';
-    return { tone: 'ok', headline, items: [], more: 0, canRepair: false };
+    return { tone: 'ok', headline: scrubDoctorText(headline), items: [], more: 0, canRepair: false };
   }
   const max = o.max ?? 8;
   const errors = summary.problems.filter((p) => p.status === 'error');
@@ -213,23 +390,61 @@ export function doctorView(summary: DoctorSummary | null, o: { quiet: boolean; m
     : 'The MCP servers here may be slow to start.';
   return {
     tone: errors.length ? 'error' : 'warn',
-    headline,
+    headline: scrubDoctorText(headline),
     items: summary.problems.slice(0, max),
     more: Math.max(0, summary.problems.length - max),
     canRepair: summary.repairable,
   };
 }
 
+/** The Repair prompt is modal, so it cannot sit unresolved in the Notification Center. */
+export function repairDialogOptions(): { modal: true } {
+  return { modal: true };
+}
+
+/**
+ * Ask whether to repair. Does not take a busy lock: the panel must keep
+ * accepting Check again and Repair while this dialog is open, and re-check
+ * `busy` when it closes so a click during the dialog is not started twice.
+ */
+export async function offerRepair(args: {
+  summary: DoctorSummary;
+  ask: (headline: string, options: { modal: true }) => Promise<string | undefined>;
+  busy: () => boolean;
+  sameFolder: () => boolean;
+  repair: () => Promise<void>;
+}): Promise<void> {
+  if (!args.summary.ok || !args.summary.repairable) { return; }
+  const headline = scrubDoctorText(doctorView(args.summary, { quiet: false })?.headline ?? 'MCP setup can be repaired.');
+  const picked = await args.ask(headline, repairDialogOptions());
+  if (picked !== 'Repair' || !args.sameFolder() || args.busy()) { return; }
+  await args.repair();
+}
+
+/** Webview messages. Repair is ignored unless the report currently says it is repairable. */
+export function acceptPanelCommand(command: unknown, summary: DoctorSummary | null): 'repair' | 'recheck' | null {
+  if (command === 'recheck') { return 'recheck'; }
+  if (command === 'repair' && !!summary?.ok && summary.repairable) { return 'repair'; }
+  return null;
+}
+
 /** After Repair: what changed, in plain words. */
 export function repairedNote(summary: DoctorSummary): string {
-  if (!summary.ok) { return `The repair did not finish: ${summary.error}`; }
+  if (!summary.ok) { return scrubDoctorText(`The repair did not finish: ${summary.error}`); }
   const n = summary.repaired ?? 0;
-  const done = n
+  const skipped = summary.skipped ?? 0;
+  const reasons = summary.skippedReasons ?? [];
+  const deleted = n
     ? `Deleted ${n} broken ${n === 1 ? 'copy' : 'copies'} of AutoDev from the npx cache. npx downloads a fresh one the next time a server starts.`
-    : 'Nothing needed deleting.';
-  return summary.status === 'error'
-    ? `${done} Something is still wrong.`
-    : `${done} Reload the window, or reconnect the MCP server, to use it.`;
+    : '';
+  const left = skipped
+    ? `Left ${skipped} broken ${skipped === 1 ? 'copy' : 'copies'} in place because ${skipped === 1 ? 'it is' : 'they are'} in use.${reasons.length ? ` ${reasons.join(' ')}` : ''}`
+    : '';
+  const done = [deleted, left].filter(Boolean).join(' ') || 'Nothing needed deleting.';
+  // Reload only when a copy was actually removed. A skip, or a no-op, changed nothing.
+  if (summary.status === 'error') { return scrubDoctorText(`${done} Something is still wrong.`); }
+  if (n > 0) { return scrubDoctorText(`${done} Reload the window, or reconnect the MCP server, to use it.`); }
+  return scrubDoctorText(done);
 }
 
 /** Split on `backticks` so the panel can set the code span in mono. Odd indexes are code. */
@@ -241,7 +456,7 @@ export function codeSpans(text: string): string[] {
 export function formatDoctorText(summary: DoctorSummary, workspace: string): string {
   const view = doctorView(summary, { quiet: false, max: 50 });
   const lines = [`MCP setup — ${workspace}`];
-  if (!view) { return lines.join('\n'); }
+  if (!view) { return scrubDoctorText(lines.join('\n')); }
   lines.push(view.headline);
   for (const problem of view.items) {
     const where = problem.server ? ` (${problem.server})` : '';
@@ -251,7 +466,7 @@ export function formatDoctorText(summary: DoctorSummary, workspace: string): str
   }
   if (view.more > 0) { lines.push(`…and ${view.more} more.`); }
   if (view.canRepair) { lines.push('Repair deletes only idle, incomplete copies of autodev-cli in the npx cache.'); }
-  return lines.join('\n');
+  return scrubDoctorText(lines.join('\n'));
 }
 
 /** How long a passive answer is reused. An explicit check passes `force`. */
@@ -259,6 +474,8 @@ export const DOCTOR_TTL_MS = 30 * 60_000;
 
 const cache = new Map<string, { at: number; p: Promise<DoctorSummary> }>();
 const lastRun = new Map<string, Promise<unknown>>();
+/** PATH CLI path → version and whether `mcp doctor` is missing. Keyed with mtime so an upgrade is noticed. */
+const pathCliFacts = new Map<string, { mtimeMs: number; version?: string; noDoctor: boolean }>();
 /** In-process work that the UI has already given up on. The next check waits for it. */
 const behind = new Map<string, Promise<void>>();
 const running = new Map<ChildProcess, () => void>();
@@ -298,6 +515,7 @@ export function resetMcpDoctorForTests(): void {
   cache.clear();
   lastRun.clear();
   behind.clear();
+  pathCliFacts.clear();
   listeners.clear();
   for (const [, stop] of [...running]) {
     try { stop(); } catch { /* best effort */ }
@@ -341,10 +559,11 @@ function doctorArgv(prefix: readonly string[], dir: string, opts: { full: boolea
 }
 
 /**
- * Locate the CLI. `detectBinPath` is the same resolver the sidebar uses for
- * provider binaries. The bundled package comes first so a published extension
- * checks with the CLI it was built with, not an older `autodev` that happens
- * to be earlier on PATH.
+ * Find a CLI file: AUTODEV_CLI_JS, then the bundled package on disk, then
+ * `autodev` from detectBinPath. A published VSIX has no bundled file, so
+ * this can return the PATH binary. resolveDoctorLaunch decides whether that
+ * binary is new enough to run: an older PATH CLI loses to the in-process
+ * doctor, which is the CLI this extension was built with.
  */
 export function resolveAutodevCli(d: {
   env: NodeJS.ProcessEnv;
@@ -414,7 +633,31 @@ function failureText(err: unknown, stderr: string, stdout: string): string {
 }
 
 function isUnavailable(stderr: string, stdout: string): boolean {
-  return /unknown command|unknown option '--no-version-probe'|too many arguments/i.test(`${stderr}\n${stdout}`);
+  // Older than 1.4.140: `error: unknown option '--json'`. A CLI with `mcp` but
+  // no doctor: `unknown command 'doctor'`. Either way this binary cannot check.
+  return /unknown command|unknown option|too many arguments/i.test(`${stderr}\n${stdout}`);
+}
+
+/**
+ * The doctor prints one JSON object. npm (and others) may write a line with
+ * a `{` before that object. Prefer a whole JSON line from the end, then a
+ * pretty-printed object that starts on its own line. Never the first `{`.
+ */
+function parseDoctorStdout(out: string): unknown | undefined {
+  const trimmed = out.trim();
+  if (!trimmed) { return undefined; }
+  try { return JSON.parse(trimmed) as unknown; } catch { /* a line before the JSON */ }
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line.startsWith('{') || !line.endsWith('}')) { continue; }
+    try { return JSON.parse(line) as unknown; } catch { /* not this line */ }
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].trim().startsWith('{')) { continue; }
+    try { return JSON.parse(lines.slice(i).join('\n')) as unknown; } catch { /* keep looking */ }
+  }
+  return undefined;
 }
 
 function spawnDoctor(
@@ -455,12 +698,10 @@ function spawnDoctor(
       }, (err, stdout, stderr) => {
         const out = String(stdout ?? '');
         const errText = String(stderr ?? '');
-        const start = out.indexOf('{');
-        if (start >= 0) {
-          try {
-            finish(summarizeDoctorReport(JSON.parse(out.slice(start)), now));
-            return;
-          } catch { /* not JSON; fall through */ }
+        const parsed = parseDoctorStdout(out);
+        if (parsed !== undefined) {
+          finish(summarizeDoctorReport(parsed, now));
+          return;
         }
         if (isUnavailable(errText, out)) {
           finish({ ok: false, unavailable: true, error: 'This AutoDev CLI has no MCP check yet (it needs a newer CLI).' });
@@ -498,17 +739,120 @@ function defaultKillTree(pid: number | undefined): void {
   later.unref?.();
 }
 
+/** `mcp doctor` shipped in autodev-cli 1.10.21. 1.4.140 added `mcp` but not the doctor. */
+export const MCP_DOCTOR_MIN_VERSION = '1.10.21';
+
+function versionAtLeast(version: string, min: string): boolean {
+  const parse = (v: string): number[] => v.split('.').map((part) => Number.parseInt(part, 10) || 0);
+  const a = parse(version);
+  const b = parse(min);
+  for (let i = 0; i < 3; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) { return diff > 0; }
+  }
+  return true;
+}
+
+function parseCliVersion(text: string): string | undefined {
+  return text.match(/\b(\d+\.\d+\.\d+)\b/)?.[1];
+}
+
+function defaultMtime(file: string): number {
+  try { return fs.statSync(file).mtimeMs; } catch { return 0; }
+}
+
+function execText(cmd: string, args: string[], deps: DoctorDeps, timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
+  const exec = deps.execFile ?? nodeExecFile;
+  const killTree = deps.killTree ?? defaultKillTree;
+  return new Promise((resolve) => {
+    let settled = false;
+    let child: ChildProcess | undefined;
+    const finish = (stdout: string, stderr: string): void => {
+      if (settled) { return; }
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout, stderr });
+    };
+    const timer = setTimeout(() => {
+      try { killTree(child?.pid); } catch { /* best effort */ }
+      finish('', '');
+    }, timeoutMs);
+    try {
+      child = exec(cmd, args, {
+        env: cliEnv(deps.env ?? process.env),
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+      }, (_err, stdout, stderr) => {
+        finish(String(stdout ?? ''), String(stderr ?? ''));
+      });
+    } catch {
+      finish('', '');
+    }
+  });
+}
+
+async function probeCliVersion(cmd: string, deps: DoctorDeps): Promise<string | undefined> {
+  const { stdout, stderr } = await execText(cmd, ['--version'], deps, 3_000);
+  return parseCliVersion(`${stdout}\n${stderr}`);
+}
+
+/**
+ * A PATH CLI is spawned only when it is new enough, and not again after it
+ * has already answered that it has no doctor. The cache is per path and
+ * version (mtime stands in for the binary, so a replaced CLI is re-read).
+ */
+async function pathCliCanDoctor(cmd: string, deps: DoctorDeps): Promise<boolean> {
+  const mtimeMs = deps.statMtime ? deps.statMtime(cmd) : defaultMtime(cmd);
+  const hit = pathCliFacts.get(cmd);
+  if (hit && hit.mtimeMs === mtimeMs) {
+    if (hit.noDoctor) { return false; }
+    return hit.version === undefined || versionAtLeast(hit.version, MCP_DOCTOR_MIN_VERSION);
+  }
+  const version = await probeCliVersion(cmd, deps);
+  const tooOld = version !== undefined && !versionAtLeast(version, MCP_DOCTOR_MIN_VERSION);
+  pathCliFacts.set(cmd, { mtimeMs, ...(version ? { version } : {}), noDoctor: tooOld });
+  return !tooOld;
+}
+
+function markPathCliNoDoctor(cmd: string): void {
+  const hit = pathCliFacts.get(cmd);
+  if (hit) { hit.noDoctor = true; return; }
+  pathCliFacts.set(cmd, { mtimeMs: 0, noDoctor: true });
+}
+
+/**
+ * CLI to spawn, or null to use the in-process doctor.
+ * In a published VSIX (no bundled file on disk) the in-process doctor is
+ * preferred unless the PATH CLI is new enough (1.10.21+) and has not already
+ * said it has no `mcp doctor`. An older PATH CLI is not spawned.
+ */
+async function resolveDoctorLaunch(deps: DoctorDeps, found: ResolvedCli | null): Promise<ResolvedCli | null> {
+  if (!found || !spawnable(found.cmd)) { return null; }
+  if (found.via === 'path' && !await pathCliCanDoctor(found.cmd, deps)) { return null; }
+  return found;
+}
+
 async function runOnce(dir: string, opts: DoctorRunOptions, deps: DoctorDeps, now: number): Promise<DoctorSummary> {
   const deep = !!(opts.full || opts.repair);
   const limit = deps.timeoutMs ?? (deep ? 180_000 : 90_000);
-  const resolved = (deps.resolve ?? (() => defaultResolve(deps)))();
+  const found = (deps.resolve ?? (() => defaultResolve(deps)))();
+  const resolved = await resolveDoctorLaunch(deps, found);
   let spawned: DoctorSummary | undefined;
-  if (resolved && spawnable(resolved.cmd)) {
+  if (resolved) {
     spawned = await spawnDoctor(resolved, dir, { full: !!opts.full, repair: !!opts.repair }, deps, now, limit);
+    if (!spawned.ok && spawned.unavailable && resolved.via === 'path') { markPathCliNoDoctor(resolved.cmd); }
     if (spawned.ok || !spawned.unavailable) { return spawned; }
   }
   if (deps.inProcessFallback === false) {
-    return spawned ?? { ok: false, unavailable: true, error: 'The AutoDev CLI was not found.' };
+    const skippedOldPath = !!found && found.via === 'path' && spawnable(found.cmd) && !resolved;
+    return spawned ?? {
+      ok: false,
+      unavailable: true,
+      error: skippedOldPath
+        ? 'This AutoDev CLI has no MCP check yet (it needs a newer CLI).'
+        : 'The AutoDev CLI was not found.',
+      checkedAt: now,
+    };
   }
   const inProcess = deps.inProcess ?? defaultInProcess;
   let timer: ReturnType<typeof setTimeout> | undefined;

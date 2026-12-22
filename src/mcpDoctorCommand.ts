@@ -10,9 +10,10 @@
 import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import {
-  doctorView,
+  acceptPanelCommand,
   formatDoctorText,
   mcpDoctorPanelHtml,
+  offerRepair,
   repairedNote,
   runMcpDoctor,
   type DoctorPanelState,
@@ -90,8 +91,10 @@ class McpDoctorPanel {
         ? (msg as { command?: unknown }).command
         : undefined;
       // The only actions. A path or a shell command in the message is ignored.
-      if (command === 'repair') { void this.repair(); }
-      else if (command === 'recheck') { void this.check(true); }
+      // Repair is ignored unless this report says the doctor can fix it.
+      const action = acceptPanelCommand(command, this.summary);
+      if (action === 'repair') { void this.repair(); }
+      else if (action === 'recheck') { void this.check(true); }
     });
     this.context.subscriptions.push(panel);
   }
@@ -137,18 +140,18 @@ class McpDoctorPanel {
     this.phase = 'ready';
     this.render();
     this.log(formatDoctorText(summary, root));
-    if (summary.ok && summary.repairable) {
-      const headline = doctorView(summary, { quiet: false })?.headline ?? 'MCP setup can be repaired.';
-      // Block the panel's Repair while this dialog is up, so the two cannot both run.
-      this.busy = true;
-      let picked: string | undefined;
-      try {
-        picked = await vscode.window.showWarningMessage(headline, 'Repair');
-      } finally {
-        this.busy = false;
-      }
-      if (picked === 'Repair' && this.workspaceRoot() === root) { await this.repair(); }
-    }
+    // The dialog is modal and does not hold `busy`. A non-modal toast can hide
+    // into the Notification Center (or never show under Do Not Disturb) without
+    // settling, which left Repair and Check again doing nothing. While the
+    // dialog is open the panel buttons still run; offerRepair checks `busy`
+    // again when it closes so the two cannot both repair.
+    await offerRepair({
+      summary,
+      ask: (headline, options) => Promise.resolve(vscode.window.showWarningMessage(headline, options, 'Repair')),
+      busy: () => this.busy,
+      sameFolder: () => this.workspaceRoot() === root,
+      repair: () => this.repair(),
+    });
   }
 
   private async repair(): Promise<void> {
