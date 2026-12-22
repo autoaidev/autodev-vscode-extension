@@ -123,6 +123,8 @@ export interface DoctorDeps {
   homedir?: string;
   env?: NodeJS.ProcessEnv;
   execPath?: string;
+  /** Running inside Electron (VS Code). Default: !!process.versions.electron. */
+  electron?: boolean;
   fileExists?: (p: string) => boolean;
 }
 
@@ -594,6 +596,14 @@ function cliEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+/** Inside VS Code, process.execPath is Electron: without ELECTRON_RUN_AS_NODE it starts VS Code, not node. */
+function nodeEnv(cmd: string, deps: DoctorDeps): NodeJS.ProcessEnv {
+  const env = cliEnv(deps.env ?? process.env);
+  const electron = deps.electron ?? !!process.versions.electron;
+  if (electron && cmd === (deps.execPath ?? process.execPath)) { env.ELECTRON_RUN_AS_NODE = '1'; }
+  return env;
+}
+
 function doctorArgv(prefix: readonly string[], dir: string, opts: { full: boolean; repair: boolean }): string[] {
   // A repair re-checks afterwards, so it uses the full check's limits.
   const deep = opts.full || opts.repair;
@@ -711,7 +721,7 @@ function spawnBundledDoctor(
     try {
       child = spawn(deps.execPath ?? process.execPath, [script, payload], {
         cwd: dir,
-        env: cliEnv(deps.env ?? process.env),
+        env: nodeEnv(deps.execPath ?? process.execPath, deps),
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -839,7 +849,7 @@ function spawnDoctor(
     try {
       child = exec(resolved.cmd, args, {
         cwd: dir,
-        env: cliEnv(deps.env ?? process.env),
+        env: nodeEnv(resolved.cmd, deps),
         maxBuffer: 8 * 1024 * 1024,
         windowsHide: true,
       }, (err, stdout, stderr) => {

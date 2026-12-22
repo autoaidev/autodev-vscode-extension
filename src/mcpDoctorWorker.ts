@@ -20,6 +20,9 @@ interface WorkerRequest {
   repair?: boolean;
 }
 
+// Set by the extension so Electron runs this file as node; probes must not inherit it.
+delete process.env.ELECTRON_RUN_AS_NODE;
+
 function stopProbes(): void {
   try { killMcpDoctorProbes(); } catch { /* best effort */ }
 }

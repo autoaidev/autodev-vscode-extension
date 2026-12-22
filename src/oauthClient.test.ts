@@ -705,3 +705,11 @@ test('credential ignore list is the CLI projectGitignore list and covers every m
   }
   assert.equal(credentialIgnoreCovers('.grok/config.toml'), true);
 });
+
+test('redactOAuthText keeps main\'s guarantees', () => {
+  const v = 'Zx9' + 'q'.repeat(30);
+  for (const s of [`code_verifier=${v}`, `refresh_token=${v}`, `access_token: ${v}`, `token=${v}`, `wss://o/ws?t=${v}&endpoint=x`, `a&code_verifier=${v}`]) {
+    assert.equal(redactOAuthText(s).includes(v), false, s);
+  }
+  assert.equal(redactOAuthText('npx task-master-ai in /x/desk-booking'), 'npx task-master-ai in /x/desk-booking');
+});

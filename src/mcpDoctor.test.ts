@@ -979,3 +979,15 @@ test('a hung bundled check is killed, and the repair modal is once per finding',
   assert.equal(fixed.key, '');
   assert.equal(repairPromptDecision('', '/work', repairable).prompt, true);
 });
+
+test('inside Electron a node-run CLI gets ELECTRON_RUN_AS_NODE', async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const exec = ((_c: string, _a: string[], o: { env: Record<string, unknown> }, cb: (e: unknown, out: string, err: string) => void) => {
+    seen.push(o.env); setTimeout(() => cb(null, JSON.stringify({ status: 'ok', entries: [], findings: [] }), ''), 0); return { pid: 1 };
+  }) as unknown as typeof execFile;
+  await runMcpDoctor(dir, { force: true }, {
+    execFile: exec, electron: true, execPath: '/opt/code/code', inProcessFallback: false,
+    resolve: () => ({ cmd: '/opt/code/code', prefix: ['/b/autodev.js'], via: 'bundled' as const }), env: { PATH: '/usr/bin' },
+  });
+  assert.equal(seen[0]?.ELECTRON_RUN_AS_NODE, '1');
+});

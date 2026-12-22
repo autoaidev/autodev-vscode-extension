@@ -764,7 +764,9 @@ function oauthErrorMessage(error: string, _description: string | undefined): str
 
 /** Single line, secrets removed. Same redactor as the MCP doctor. */
 export function redactOAuthText(text: string): string {
-  return redactSecrets(text.replace(/[\r\n]+/g, ' '));
+  return redactSecrets(text.replace(/[\r\n]+/g, ' '))
+    .replace(/((?:https?|wss?):\/\/[^\s?]+)\?[^\s]*/gi, '$1?<redacted>')
+    .replace(/\b(code_verifier|access_token|refresh_token|id_token|token)["']?\s*[:=]\s*["']?[^\s&"',}]+/gi, '$1=<redacted>');
 }
 
 /** Single-line label safe to put in a toast or the output channel. */
