@@ -16,9 +16,9 @@ export const settingsPanelHtml = `
   <code style="font-size:11px">pip install cozempic</code> then <code style="font-size:11px">cozempic init</code>
 </div>
   <div class="cfg-section">Office (team dashboard)</div>
-  <div style="font-size:11px;color:var(--vscode-descriptionForeground);line-height:1.5;margin-bottom:6px">Working solo? Leave this blank &mdash; it only connects the agent to a shared Pixel Office for team runs. Sign in in the browser, or paste the full invite link (the whole <code style="font-size:10px">wss://&hellip;</code> URL) below.</div>
+  <div style="font-size:11px;color:var(--vscode-descriptionForeground);line-height:1.5;margin-bottom:6px">Working solo? Leave this blank &mdash; it only connects the agent to a shared Pixel Office for team runs. Sign in in the browser, or paste the full invite link (the whole <code style="font-size:10px">wss://&hellip;</code> URL) below. The Pixel Office card above the Start button shows which office this folder is connected to.</div>
   <div style="margin-bottom:8px"><button class="cfg-save" id="signInOfficeBtn" type="button">Sign in to Pixel Office</button></div>
-  <div class="cfg-field"><label class="cfg-label">Office invite link</label><input class="cfg-input" id="cfg_wsUrl" placeholder="Paste your Office invite link…"></div>
+  <div class="cfg-field"><label class="cfg-label" for="cfg_wsUrl">Office invite link</label><input class="cfg-input" id="cfg_wsUrl" type="password" autocomplete="off" placeholder="Paste your Office invite link…"></div>
   <div class="cfg-section">Discord</div>
   <div class="cfg-field"><label class="cfg-label">Bot Token</label><input class="cfg-input" id="cfg_discordToken" type="password" placeholder="Bot token"></div>
   <div class="cfg-field"><label class="cfg-label">Channel ID</label><input class="cfg-input" id="cfg_discordChannelId" placeholder="123456789"></div>

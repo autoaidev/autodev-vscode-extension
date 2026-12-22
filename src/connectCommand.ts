@@ -4,7 +4,8 @@ import { ConfigManager } from 'autodev-cli/configManager';
 import { loadSettings } from './settings';
 import { clearOfficeMcpOptOut } from './settingsIntent';
 import { clearCurrentOfficeSecret, protectCredentialCopies, registerOAuthUriHandler, startOAuthSignIn } from './oauthConnect';
-import { issuerOrigin, PIXEL_OFFICE_ISSUER as pixelOfficeIssuer, SYNTHETICMEM_ISSUER as syntheticMemIssuer, type OAuthScope } from './oauthClient';
+import { issuerOrigin, PIXEL_OFFICE_ISSUER as pixelOfficeIssuer, redactOAuthText, SYNTHETICMEM_ISSUER as syntheticMemIssuer, type OAuthScope } from './oauthClient';
+import { emitSignIn } from './signInEvents';
 
 // ---------------------------------------------------------------------------
 // "Connect" command
@@ -145,16 +146,20 @@ async function connectOffice(
         }
       },
     });
-    if (typed === undefined) { return; }
+    if (typed === undefined) {
+      emitSignIn('office-custom', 'idle');
+      return;
+    }
     issuer = issuerOrigin(typed);
   }
-  await startOAuthSignIn(context, scope, issuer, deps);
+  await startOAuthSignIn(context, scope, issuer, deps, mode);
 }
 
 async function connectOfficeByUrl(context: vscode.ExtensionContext, deps: ConnectDeps): Promise<void> {
   const { log, onConnected } = deps;
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (!root) {
+    emitSignIn('paste', 'failed', 'Open a folder first.');
     vscode.window.showWarningMessage('AutoDev: Open a workspace folder before connecting to an office.');
     return;
   }
@@ -176,8 +181,9 @@ async function connectOfficeByUrl(context: vscode.ExtensionContext, deps: Connec
     },
   });
 
-  if (input === undefined) { return; } // user cancelled
+  if (input === undefined) { emitSignIn('paste', 'idle'); return; } // user cancelled
   const url = input.trim();
+  emitSignIn('paste', 'pending');
   const isWs = url.startsWith('ws://') || url.startsWith('wss://');
 
   await vscode.window.withProgress(
@@ -209,12 +215,14 @@ async function connectOfficeByUrl(context: vscode.ExtensionContext, deps: Connec
         // Re-read the just-written settings to name the office in the toast.
         const s = loadSettings();
         const slug = s.webhookSlug || 'office';
+        emitSignIn('paste', 'connected', 'Connected.');
         onConnected(); // refresh the sidebar so SERVER/status shows connected
         log(`Connected to office (endpoint: ${slug})`);
         vscode.window.showInformationMessage(`AutoDev: Connected to office ${slug}`);
       } catch (err) {
         const raw = err instanceof Error ? err.message : String(err);
         const msg = redactUrls(raw, url);
+        emitSignIn('paste', 'failed', redactOAuthText(msg));
         log(`Connect to office failed: ${msg}`);
         vscode.window.showErrorMessage(`AutoDev: Failed to connect to office — ${msg}`);
       }

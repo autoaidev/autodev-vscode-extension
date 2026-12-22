@@ -106,6 +106,10 @@ export interface StoredOfficeToken {
   issuer: string;
   slug: string;
   connectUrl: string;
+  /** Display only. Records written by older builds do not have these. */
+  officeName?: string;
+  agentSlug?: string;
+  agentName?: string;
 }
 
 export interface StoredMemoryToken {
@@ -581,6 +585,9 @@ export function serializeOfficeSecret(token: OfficeToken, issuer: string, connec
     issuer: issuerOrigin(issuer),
     slug: token.office.slug,
     connectUrl,
+    officeName: token.office.name,
+    agentSlug: token.agent.slug,
+    agentName: token.agent.name,
   };
   return JSON.stringify(stored);
 }
@@ -597,7 +604,12 @@ export function parseStoredOfficeToken(raw: string | undefined): StoredOfficeTok
   if (typeof accessToken !== 'string' || accessToken.length === 0) { return undefined; }
   if (typeof issuer !== 'string' || typeof slug !== 'string' || typeof connectUrl !== 'string') { return undefined; }
   if (!accessToken.trim() || !issuer.trim() || !slug.trim() || !connectUrl.trim()) { return undefined; }
-  return { accessToken, issuer, slug, connectUrl };
+  const stored: StoredOfficeToken = { accessToken, issuer, slug, connectUrl };
+  for (const key of ['officeName', 'agentSlug', 'agentName'] as const) {
+    const label = value[key];
+    if (typeof label === 'string' && label.trim()) { stored[key] = label; }
+  }
+  return stored;
 }
 
 export function serializeMemorySecret(token: MemoryToken, issuer: string): string {

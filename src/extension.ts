@@ -126,7 +126,8 @@ export function activate(context: vscode.ExtensionContext): void {
             () => _out.show(true),
           );
         },
-        log,
+        // The sidebar reads the loop's WebSocket lines for the office card's live status.
+        log: (msg) => { log(msg); sidebar.noteLoopLog(msg); },
         onStatusChange: (state, task) => {
           sidebar.setLoopState(state, task);
           log(`Loop: ${state}${task ? `  ${task}` : ''}`);

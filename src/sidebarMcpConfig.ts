@@ -198,15 +198,20 @@ export const mcpConfigHtml = `
     <div class="mcp-acc-head" data-acc="syntheticmem">
       <input type="checkbox" id="mcpSynthmem_enabled" title="Include SyntheticMem in synced provider configs">
       <span class="mcp-acc-title">SyntheticMem <span class="mcp-acc-sub">permanent agent memory · remote MCP</span></span>
+      <span id="mcpSynthmem_badge"></span>
       <span class="mcp-acc-chev">&#9656;</span>
     </div>
     <div class="mcp-acc-body">
-      <div class="mcp-help">Permanent, provenance-aware memory for your agent (<code style="font-size:11px">syntheticmem.com</code>). Sign in, paste a key, or grab a free 24h demo key — no signup. <a href="https://syntheticmem.com/app" target="_blank" style="color:var(--vscode-textLink-foreground)">Register for a permanent key →</a></div>
-      <div class="cfg-field"><label class="cfg-label">Agent key <small style="opacity:.6">(agt_…)</small></label><input class="cfg-input" id="mcpSynthmem_key" type="password" placeholder="agt_…"></div>
-      <div class="mcp-card-actions" style="justify-content:space-between;gap:6px">
-        <button class="mcp-install-btn" id="mcpSynthmem_signInBtn" style="padding:4px 10px;font-size:11px">Sign in</button>
-        <button class="mcp-install-btn" id="mcpSynthmem_demoBtn" style="padding:4px 10px;font-size:11px">Get a free 24h demo key</button>
-        <button class="mcp-remove-btn" id="removeMcpSynthmemBtn">Remove</button>
+      <!-- Connected summary, or Sign in with its spinner / error. Rendered by the extension (sidebarConnectionCards.ts). -->
+      <div id="mcpSynthmem_conn"></div>
+      <div id="mcpSynthmem_form">
+        <div class="mcp-help">Paste an agent key, or grab a free 24h demo key — no signup. <a href="https://syntheticmem.com/app" target="_blank" style="color:var(--vscode-textLink-foreground)">Register for a permanent key →</a></div>
+        <div class="cfg-field"><label class="cfg-label" for="mcpSynthmem_key">Agent key <small style="opacity:.6">(agt_…)</small></label><input class="cfg-input" id="mcpSynthmem_key" type="password" placeholder="agt_…" autocomplete="off"></div>
+        <div class="mcp-card-actions" style="justify-content:space-between;gap:6px">
+          <button class="mcp-install-btn" id="mcpSynthmem_useKeyBtn" style="padding:4px 10px;font-size:11px">Use this key</button>
+          <button class="mcp-install-btn" id="mcpSynthmem_demoBtn" style="padding:4px 10px;font-size:11px">Get a free 24h demo key</button>
+          <button class="mcp-remove-btn" id="removeMcpSynthmemBtn">Remove</button>
+        </div>
       </div>
       <div id="mcpSynthmem_status" style="font-size:11px;margin-top:6px;min-height:14px;color:var(--vscode-descriptionForeground)"></div>
     </div>
@@ -903,10 +908,14 @@ function _bindMcpEvents(){
       else { _setAccDisabled('mcpAcc_syntheticmem', true); _setSynthStatus('', 'Removing…'); vscode.postMessage({command:'disableSyntheticmem'}); }
     });
   }
-  const smSignIn = document.getElementById('mcpSynthmem_signInBtn');
-  if(smSignIn){
-    smSignIn.addEventListener('click', function(){
-      vscode.postMessage({command:'signInMemory'});
+  // "Use this key": turn the server on with the key in the field (same path as ticking the box).
+  const smUseKey = document.getElementById('mcpSynthmem_useKeyBtn');
+  if(smUseKey){
+    smUseKey.addEventListener('click', function(){
+      const cb = document.getElementById('mcpSynthmem_enabled');
+      if(cb) cb.checked = true;
+      _setAccDisabled('mcpAcc_syntheticmem', false);
+      _applySyntheticmem();
     });
   }
   const smDemo = document.getElementById('mcpSynthmem_demoBtn');

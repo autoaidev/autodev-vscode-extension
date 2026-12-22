@@ -1,10 +1,12 @@
+import * as fs from 'fs';
 import { applyWsUrl } from 'autodev-cli/connect';
 import { ConfigManager } from 'autodev-cli/configManager';
 import { remoteCatalogEntry, remoteServerSpec } from 'autodev-cli/core/mcpCatalog';
 import { loadProjectUserMcp, removeProjectUserMcp, saveProjectUserMcp } from 'autodev-cli/core/projectMcp';
 import { ensureGitExclude, gitExcludeFile, gitIgnoreModeOf } from 'autodev-cli/core/projectGitignore';
 import { ensureAttachedIgnore, isAttachedRoot } from 'autodev-cli/core/attachedFolder';
-import { loadSettingsForRoot } from 'autodev-cli/core/settingsLoader';
+import { loadSettingsForRoot, mergeSettingsForRoot, settingsReadPath, settingsWritePath } from 'autodev-cli/core/settingsLoader';
+import { updateJsonConfig } from 'autodev-cli/core/jsoncFile';
 import { applyAllSkills, applyMcpSkills } from 'autodev-cli/protocolSections';
 import { clearOfficeMcpOptOut } from './settingsIntent';
 import {
@@ -252,4 +254,68 @@ export async function disconnectSyntheticMem(
   if (entry) { removeProjectUserMcp(root, entry.id); }
   protectCredentialCopies(root);
   return { revoked, warning };
+}
+
+/**
+ * Settings keys that bind a folder to an office: the ones `autodev connect`
+ * writes, the documented aliases the CLI loader folds into them
+ * (`officeWsUrl` / `apiKey` / `slug`), and the office's agent id.
+ */
+export const OFFICE_BINDING_KEYS: readonly string[] = [
+  'wsUrl', 'serverBaseUrl', 'serverApiKey', 'webhookSlug',
+  'officeWsUrl', 'apiKey', 'slug',
+  'agentId',
+];
+
+/**
+ * Remove the office binding from this folder's `.autodev/settings.json`.
+ * Every other key stays. A legacy `.vscode/autodev.json` is migrated first,
+ * the same way every CLI settings write does. Throws, writing nothing, when
+ * the settings file does not parse. Returns true when the file changed.
+ */
+export function unbindOfficeSettings(root: string): boolean {
+  if (!root) { return false; }
+  const writePath = settingsWritePath(root);
+  if (settingsReadPath(root) !== writePath) {
+    // Copies the legacy file to the canonical path (0600). Reads prefer it from now on.
+    mergeSettingsForRoot(root, {});
+  }
+  if (!fs.existsSync(writePath)) { return false; }
+  const result = updateJsonConfig(writePath, (cfg) => {
+    let changed = false;
+    for (const key of OFFICE_BINDING_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(cfg, key)) {
+        delete cfg[key];
+        changed = true;
+      }
+    }
+    return changed ? undefined : false;
+  }, { secure: true, warnRoot: root });
+  return result === 'written';
+}
+
+/**
+ * Disconnect this folder from its office.
+ *  1. Drop this workspace's OAuth office secret and slug, so the next loop
+ *     start does not write the key back (same as clearCurrentOfficeSecret).
+ *  2. Remove the binding from `.autodev/settings.json` (unbindOfficeSettings).
+ *  3. Re-sync the project MCP config: an unbound folder gets no
+ *     `pixel-office` entry, and the sync prunes the one it wrote.
+ * The agent's key is never revoked: it is the agent's own key in the office,
+ * and the character stays there. The caller stops a running loop first.
+ */
+export async function disconnectOffice(
+  context: OAuthWorkspaceContext,
+  root: string,
+): Promise<{ settingsChanged: boolean; warning?: string }> {
+  await clearCurrentOfficeSecret(context, root);
+  const settingsChanged = unbindOfficeSettings(root);
+  let warning: string | undefined;
+  try {
+    ConfigManager.syncProjectMcpServers(root);
+  } catch (err) {
+    warning = err instanceof Error ? redactOAuthText(err.message) : 'MCP config sync failed.';
+  }
+  protectCredentialCopies(root);
+  return { settingsChanged, ...(warning ? { warning } : {}) };
 }

@@ -2,6 +2,17 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [Unreleased]
+
+### Added
+- **Pixel Office card in the sidebar, above the Start button.** Not connected: one line of help, **Sign in** (app.pixeloffice.org), **Self-hosted…** and **Paste invite link**. Connected: the office, the agent, the server, a masked key hint (`agt_…9f2c`, never the key) and the live status (Online, Connecting…, Offline), with **Open office**, **Switch office** and **Disconnect**. Disconnect asks first, stops a running loop, then removes this folder's office binding, its OAuth secret and the office MCP entry. The agent's key is not revoked; the agent stays in the office.
+- **"Already connected" detection from every source:** `.autodev/settings.json` (written by `autodev connect`, a pasted invite or the CLI), the OAuth secret in SecretStorage, attached folders and office character folders run by the AutoDev app, and the live connection (this window's loop, or another AutoDev process's presence lock). When sources disagree the card shows the key the loop really uses. Folders the AutoDev app manages show their office but leave Switch and Disconnect to the app.
+- **SyntheticMem shows when it is connected.** With a sign-in or a key it says "Connected as <agent>" with a masked key hint and Disconnect, instead of asking you to sign in again. A free demo key says when it expires. The header shows Connected, Demo key or Off.
+- **Feedback at the button.** Sign-in shows a spinner and a Cancel link while the browser is open, then a clear message and **Try again** after a cancel or a timeout.
+
+### Changed
+- The Office invite link field in Settings is masked.
+
 ## [1.0.395] — 2026-12-22
 
 ### Changed
