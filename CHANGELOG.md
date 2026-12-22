@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.395] — 2026-12-22
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.20 shared core.** PR-mode runs keep their own scaffold files (including the Copilot hook settings) out of commits, also across a rebase or restore and on a fresh clone, and the PR lists any commits that were rewritten.
+
 ## [1.0.394] — 2026-12-21
 
 ### Security
