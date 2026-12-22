@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.397] — 2026-12-22
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.21 shared core.** Nothing changes in the extension itself. The CLI's new `autodev mcp doctor` checks that a workspace's AutoDev and npx MCP entries will start; run it from a terminal.
+
 ## [1.0.396] — 2026-12-22
 
 ### Added
