@@ -2,7 +2,7 @@
 
 All notable changes to AutoAIDev are documented here.
 
-## [Unreleased]
+## [1.0.396] — 2026-12-22
 
 ### Added
 - **Pixel Office card in the sidebar, above the Start button.** Not connected: one line of help, **Sign in** (app.pixeloffice.org), **Self-hosted…** and **Paste invite link**. Connected: the office, the agent, the server, a masked key hint (`agt_…9f2c`, never the key) and the live status (Online, Connecting…, Offline), with **Open office**, **Switch office** and **Disconnect**. Disconnect asks first, stops a running loop, then removes this folder's office binding, its OAuth secret and the office MCP entry. The agent's key is not revoked; the agent stays in the office.
