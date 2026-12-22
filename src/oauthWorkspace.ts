@@ -1,12 +1,16 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import { applyWsUrl } from 'autodev-cli/connect';
 import { ConfigManager } from 'autodev-cli/configManager';
 import { remoteCatalogEntry, remoteServerSpec } from 'autodev-cli/core/mcpCatalog';
 import { loadProjectUserMcp, removeProjectUserMcp, saveProjectUserMcp } from 'autodev-cli/core/projectMcp';
 import { ensureGitExclude, gitExcludeFile, gitIgnoreModeOf } from 'autodev-cli/core/projectGitignore';
 import { ensureAttachedIgnore, isAttachedRoot } from 'autodev-cli/core/attachedFolder';
-import { loadSettingsForRoot } from 'autodev-cli/core/settingsLoader';
+import { loadSettingsForRoot, settingsReadPath, settingsWritePath } from 'autodev-cli/core/settingsLoader';
+import { readJsonConfig } from 'autodev-cli/core/jsoncFile';
 import { applyAllSkills, applyMcpSkills } from 'autodev-cli/protocolSections';
 import { clearOfficeMcpOptOut } from './settingsIntent';
+import { BINDING_SETTING_KEYS } from './secretMasking';
 import {
   CREDENTIAL_IGNORE_ENTRIES,
   chmodCredentialFiles,
@@ -15,6 +19,7 @@ import {
   OFFICE_SLUG_STATE_KEY,
   officeConnectUrl,
   officeSecretKey,
+  OFFICE_WEB_HINT_STATE_KEY,
   OAuthProtocolError,
   parseStoredMemoryToken,
   parseStoredOfficeToken,
@@ -128,6 +133,8 @@ export async function applyOfficeConnection(
     serializeOfficeSecret(token, issuer, connectUrl),
   );
   await context.workspaceState.update(OFFICE_SLUG_STATE_KEY, token.office.slug);
+  // The OAuth record names its own web app; a hint from an older pasted setup URL no longer applies.
+  await context.workspaceState.update(OFFICE_WEB_HINT_STATE_KEY, undefined);
   applyWsUrl(root, connectUrl, { reenableOfficeMcp: true });
   if (clearOfficeMcpOptOut(root)) {
     ConfigManager.syncProjectMcpServers(root);
@@ -252,4 +259,100 @@ export async function disconnectSyntheticMem(
   if (entry) { removeProjectUserMcp(root, entry.id); }
   protectCredentialCopies(root);
   return { revoked, warning };
+}
+
+/**
+ * Settings keys that bind a folder to an office: the ones `autodev connect`
+ * writes, the documented aliases the CLI loader folds into them
+ * (`officeWsUrl` / `apiKey` / `slug`), and the office's agent id.
+ */
+export const OFFICE_BINDING_KEYS: readonly string[] = BINDING_SETTING_KEYS;
+
+function relSettings(root: string, file: string): string {
+  return path.relative(root, file).split(path.sep).join('/') || file;
+}
+
+/**
+ * Check that the office binding can be removed from this folder's settings,
+ * without writing anything. Returns the new settings object (binding keys
+ * removed), or undefined when there is no settings file or no binding key in
+ * it. Throws, with the keys to remove by hand, when the file does not parse or
+ * is JSONC (AutoDev does not rewrite a file with comments).
+ */
+export function planOfficeUnbind(root: string): { file: string; next: Record<string, unknown> } | undefined {
+  if (!root) { return undefined; }
+  const readPath = settingsReadPath(root);
+  const writePath = settingsWritePath(root);
+  const read = readJsonConfig(readPath);
+  const keys = OFFICE_BINDING_KEYS.join(', ');
+  if (!read.ok) {
+    throw new Error(`${relSettings(root, readPath)} is not valid JSON (${read.error}). Fix it, or remove these keys by hand: ${keys}.`);
+  }
+  if (!read.exists) { return undefined; }
+  const present = OFFICE_BINDING_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(read.value, key));
+  if (present.length === 0) { return undefined; }
+  // A legacy .vscode/autodev.json is only read; the result goes to the canonical
+  // file (the same migration every CLI settings write does).
+  if (readPath === writePath && !read.plainJson) {
+    throw new Error(`${relSettings(root, readPath)} has comments, which AutoDev does not rewrite. Remove these keys by hand: ${present.join(', ')}.`);
+  }
+  const next: Record<string, unknown> = { ...read.value };
+  for (const key of present) { delete next[key]; }
+  return { file: writePath, next };
+}
+
+/** Replace `file` in one step: write a 0600 sibling, then rename it over the file. */
+function writeFileAtomic(file: string, data: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* nothing to clean */ }
+    throw err;
+  }
+  try { fs.chmodSync(file, 0o600); } catch { /* non-POSIX */ }
+}
+
+/**
+ * Remove the office binding from this folder's `.autodev/settings.json`.
+ * Every other key stays. The file is replaced atomically, or not at all
+ * (see planOfficeUnbind for when it refuses). Returns true when it changed.
+ */
+export function unbindOfficeSettings(root: string): boolean {
+  const plan = planOfficeUnbind(root);
+  if (!plan) { return false; }
+  writeFileAtomic(plan.file, JSON.stringify(plan.next, null, 2) + '\n');
+  return true;
+}
+
+/**
+ * Disconnect this folder from its office, all or nothing:
+ *  1. Check settings.json can be rewritten (throws before anything changes).
+ *  2. Replace it atomically without the binding keys.
+ *  3. Only then drop the OAuth slug (which alone stops injectOfficeTokenFromSecret)
+ *     and this workspace's OAuth secret, and the pasted setup-URL web hint.
+ *  4. Re-sync the project MCP config: an unbound folder gets no
+ *     `pixel-office` entry, and the sync prunes the one it wrote.
+ * The agent's key is never revoked: it is the agent's own key in the office,
+ * and the character stays there. The caller stops a running loop first.
+ */
+export async function disconnectOffice(
+  context: OAuthWorkspaceContext,
+  root: string,
+): Promise<{ settingsChanged: boolean; warning?: string }> {
+  const plan = planOfficeUnbind(root);
+  if (plan) { writeFileAtomic(plan.file, JSON.stringify(plan.next, null, 2) + '\n'); }
+  await context.workspaceState.update(OFFICE_SLUG_STATE_KEY, undefined);
+  await context.workspaceState.update(OFFICE_WEB_HINT_STATE_KEY, undefined);
+  await clearCurrentOfficeSecret(context, root);
+  let warning: string | undefined;
+  try {
+    ConfigManager.syncProjectMcpServers(root);
+  } catch (err) {
+    warning = err instanceof Error ? redactOAuthText(err.message) : 'MCP config sync failed.';
+  }
+  protectCredentialCopies(root);
+  return { settingsChanged: !!plan, ...(warning ? { warning } : {}) };
 }

@@ -23,12 +23,14 @@ import {
   type RedirectChoice,
 } from './oauthClient';
 import { applyMemoryConnection, applyOfficeConnection } from './oauthWorkspace';
+import { emitSignIn, targetOfMode, type SignInMode } from './signInEvents';
 
 export {
   applyMemoryConnection,
   applyOfficeConnection,
   clearCurrentOfficeSecret,
   clearMemoryOAuthSecret,
+  disconnectOffice,
   disconnectSyntheticMem,
   injectMemoryTokenFromSecret,
   injectOfficeTokenFromSecret,
@@ -50,6 +52,8 @@ interface PersistedPending {
   tokenUrl: string;
   createdAt: number;
   workspaceRoot: string;
+  /** Card mode that started it, so a retry after a reload repeats the same flow. */
+  mode?: SignInMode;
 }
 
 interface Waiter {
@@ -70,6 +74,7 @@ let signInGeneration = 0;
 let signInInFlight = false;
 let activeLoopback: LoopbackHandle | undefined;
 let activeAbort: AbortController | undefined;
+let activeMode: SignInMode | undefined;
 let persistChain: Promise<void> = Promise.resolve();
 
 function enqueuePersist(work: () => Promise<void>): Promise<void> {
@@ -165,6 +170,7 @@ async function persistPending(
   pending: PendingAuth,
   workspaceRoot: string,
   generation: number,
+  mode: SignInMode,
 ): Promise<void> {
   await enqueuePersist(async () => {
     if (generation !== signInGeneration) { return; }
@@ -176,6 +182,7 @@ async function persistPending(
       tokenUrl: pending.tokenUrl,
       createdAt: pending.createdAt,
       workspaceRoot,
+      mode,
     };
     await context.globalState.update(PENDING_STATE_KEY, stored);
     if (generation !== signInGeneration) { return; }
@@ -200,20 +207,33 @@ async function reportConnected(
   root: string,
   issuer: string,
   context: vscode.ExtensionContext,
+  mode: SignInMode,
 ): Promise<void> {
   if (result.scope === 'office') {
     const applied = await applyOfficeConnection(context, root, result.office, issuer);
     const label = safeDisplayLabel(applied.label) || 'office';
     const slug = safeDisplayLabel(applied.slug) || 'office';
+    emitSignIn(mode, 'connected', `Connected to ${label}.`);
     next.onConnected();
     next.log(`Connected to office (endpoint: ${slug})`);
     vscode.window.showInformationMessage(`AutoDev: Connected to office ${label}`);
     return;
   }
   const applied = await applyMemoryConnection(context, root, result.memory, issuer);
+  emitSignIn(mode, 'connected', `Connected as ${applied.label}.`);
   next.onConnected();
   next.log('Connected to SyntheticMem');
   vscode.window.showInformationMessage(`AutoDev: SyntheticMem connected — ${applied.label}`);
+}
+
+/**
+ * Cancel the browser sign-in that is waiting, if any (the card's Cancel link).
+ * Same as the notification's Cancel button. Returns false when none is running.
+ */
+export function cancelOAuthSignIn(): boolean {
+  if (!activeAbort || activeAbort.signal.aborted) { return false; }
+  activeAbort.abort();
+  return true;
 }
 
 /** Browser editors cannot finish a vscode:// redirect. Offer paste-a-URL instead. */
@@ -264,11 +284,13 @@ export async function startOAuthSignIn(
   scope: OAuthScope,
   issuer: string,
   next: OAuthDeps,
+  mode: SignInMode = scope === 'memory' ? 'memory' : 'office',
 ): Promise<void> {
   deps = next;
   extensionContext = context;
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (!root) {
+    emitSignIn(mode, 'failed', 'Open a folder first.');
     vscode.window.showWarningMessage('AutoDev: Open a workspace folder before connecting.');
     return;
   }
@@ -278,20 +300,28 @@ export async function startOAuthSignIn(
     uiKind: vscode.env.uiKind === vscode.UIKind.Web ? 'web' : 'desktop',
   });
   if (choice.kind === 'unsupported') {
+    emitSignIn(mode, 'failed', 'Browser sign-in does not work in the web editor. Paste an invite link instead.');
     await explainWebConnectUnsupported();
     return;
   }
   const generation = ++signInGeneration;
   const previousAbort = activeAbort;
   const previousLoop = activeLoopback;
+  const previousMode = activeMode;
   const abort = new AbortController();
   activeAbort = abort;
+  activeMode = mode;
   activeLoopback = undefined;
   signInInFlight = true;
+  if (previousAbort && !previousAbort.signal.aborted && previousMode && targetOfMode(previousMode) !== targetOfMode(mode)) {
+    // The superseded flow returns without a report; tell its card here.
+    emitSignIn(previousMode, 'cancelled', 'Cancelled because another sign-in started.');
+  }
   previousAbort?.abort();
   const stillCurrent = (): boolean => generation === signInGeneration;
 
   const title = scope === 'office' ? 'AutoDev: Sign in to Pixel Office…' : 'AutoDev: Sign in to SyntheticMem…';
+  emitSignIn(mode, 'pending');
   let loopback: LoopbackHandle | undefined;
   const remembering = new RememberingPending();
   try {
@@ -335,7 +365,7 @@ export async function startOAuthSignIn(
             }
             const state = new URL(authorizeUrl).searchParams.get('state') ?? '';
             if (remembering.last && remembering.last.state === state) {
-              await persistPending(context, remembering.last, root, generation);
+              await persistPending(context, remembering.last, root, generation, mode);
             }
             if (!stillCurrent() || abort.signal.aborted) {
               throw new OAuthProtocolError('Sign-in cancelled.', 'access_denied');
@@ -347,7 +377,7 @@ export async function startOAuthSignIn(
         if (!stillCurrent()) { return; }
         await clearPersisted(context, generation);
         if (!stillCurrent()) { return; }
-        await reportConnected(next, result, root, origin, context);
+        await reportConnected(next, result, root, origin, context, mode);
       },
     );
   } catch (err) {
@@ -358,16 +388,18 @@ export async function startOAuthSignIn(
       || abort.signal.aborted;
     const message = err instanceof Error ? redactOAuthText(err.message) : 'Sign-in failed.';
     if (cancelled) {
+      emitSignIn(mode, 'cancelled', 'Sign-in cancelled.');
       next.log('OAuth sign-in cancelled');
       vscode.window.showInformationMessage('AutoDev: Sign-in cancelled.');
     } else {
+      emitSignIn(mode, 'failed', message);
       next.log(`OAuth sign-in failed: ${message}`);
       vscode.window.showErrorMessage(`AutoDev: ${message}`);
     }
   } finally {
     if (loopback) { await loopback.close(); }
     if (activeLoopback === loopback) { activeLoopback = undefined; }
-    if (activeAbort === abort) { activeAbort = undefined; }
+    if (activeAbort === abort) { activeAbort = undefined; activeMode = undefined; }
     if (stillCurrent()) { signInInFlight = false; }
   }
 }
@@ -389,15 +421,18 @@ async function resumePersistedSignIn(callback: CallbackResult): Promise<void> {
     && isTrustedTokenEndpoint(stored.tokenUrl);
   const roots = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
   const rootOk = roots.includes(stored.workspaceRoot);
+  const mode: SignInMode = isSignInMode(stored.mode) ? stored.mode : (stored.scope === 'memory' ? 'memory' : 'office');
   if (expired || !trusted || !rootOk) {
     if (generation !== signInGeneration) { return; }
     await clearPersisted(context, generation);
     if (generation !== signInGeneration) { return; }
     if (expired) {
+      emitSignIn(mode, 'failed', 'Sign-in expired. Try again.');
       vscode.window.showWarningMessage('AutoDev: Sign-in expired. Try again.');
     } else if (!rootOk) {
       vscode.window.showWarningMessage('AutoDev: Open the workspace this sign-in started in, then try again.');
     } else {
+      emitSignIn(mode, 'failed', 'Saved sign-in was not usable. Try again.');
       vscode.window.showWarningMessage('AutoDev: Saved sign-in was not usable. Try again.');
     }
     return;
@@ -430,16 +465,22 @@ async function resumePersistedSignIn(callback: CallbackResult): Promise<void> {
     });
     if (generation !== signInGeneration || signInInFlight) { return; }
     await clearPersisted(context, generation);
-    await reportConnected(next, result, stored.workspaceRoot, new URL(stored.tokenUrl).origin, context);
+    await reportConnected(next, result, stored.workspaceRoot, new URL(stored.tokenUrl).origin, context, mode);
   } catch (err) {
     if (generation !== signInGeneration || signInInFlight) { return; }
     await clearPersisted(context, generation);
     const message = err instanceof Error ? redactOAuthText(err.message) : 'Sign-in failed.';
     if (err instanceof OAuthProtocolError && err.oauthError === 'access_denied') {
+      emitSignIn(mode, 'cancelled', 'Sign-in cancelled.');
       vscode.window.showInformationMessage('AutoDev: Sign-in cancelled.');
       return;
     }
+    emitSignIn(mode, 'failed', message);
     next.log(`OAuth sign-in failed: ${message}`);
     vscode.window.showErrorMessage(`AutoDev: ${message}`);
   }
+}
+
+function isSignInMode(value: unknown): value is SignInMode {
+  return value === 'office' || value === 'office-custom' || value === 'memory' || value === 'paste';
 }

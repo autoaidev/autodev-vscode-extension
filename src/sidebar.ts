@@ -18,7 +18,39 @@ import { ProviderId, ProviderConfig, PROVIDERS } from 'autodev-cli/providers';
 import { LoopState } from 'autodev-cli/taskLoop';
 import { taskLoopRunner } from 'autodev-cli/taskLoop';
 import { loadSettings, saveSettings, AutodevSettings, getBuiltinProfiles } from './settings';
-import { clearMemoryOAuthSecret, disconnectSyntheticMem, injectMemoryTokenFromSecret, protectCredentialCopies } from './oauthConnect';
+import { cancelOAuthSignIn, clearMemoryOAuthSecret, disconnectOffice, disconnectSyntheticMem, injectMemoryTokenFromSecret, protectCredentialCopies } from './oauthConnect';
+import {
+  classifyLoopLog,
+  mergeWsSignal,
+  collectMemorySources,
+  collectOfficeSources,
+  demoMarkerFor,
+  MEMORY_DEMO_STATE_KEY,
+  resolveMemoryConnection,
+  resolveOfficeConnection,
+  type MemoryConnection,
+  type OfficeConnection,
+  type WsSignal,
+} from './connectionState';
+import { CONNECTION_COMMANDS, handleConnectionMessage, switchOfficeChoices, type ConnectionDeps } from './connectionMessages';
+import { connectionCardsCss, connectionCardsScript, officeCardHtml, renderMemoryBadge, renderMemoryPanel, renderOfficeCard } from './sidebarConnectionCards';
+import { clearSignIn, latestSignIn, onSignIn, type SignInEvent } from './signInEvents';
+import {
+  MASKED_SECRET,
+  MaskedInputError,
+  maskMcpForWebview,
+  maskSettingsForWebview,
+  planSettingsSave,
+  resolveSecretInput,
+  isBareToken,
+  restoreMaskedEnv,
+  restoreMaskedMcp,
+  settingsSecretFlags,
+} from './secretMasking';
+import { memorySecretKey, OFFICE_WEB_HINT_STATE_KEY, parseStoredMemoryToken, redactOAuthText } from './oauthClient';
+import { clearCurrentOfficeSecret, planOfficeUnbind } from './oauthWorkspace';
+import { clearOfficeMcpOptOut } from './settingsIntent';
+import { applyWsUrl } from 'autodev-cli/connect';
 import { keepExplicitMarker, noteResumeSessionChoice } from './settingsIntent';
 import { applyMcpSkills, applyAllSkills } from 'autodev-cli/protocolSections';
 import { Task, parseTodo, pruneTodoToArchive } from 'autodev-cli/todo';
@@ -81,6 +113,21 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   private _binInstalled: Record<string, boolean> = {}; // provider CLI bin -> on PATH (Step-0 probe)
   private _binPath: Record<string, string> = {};       // provider CLI bin -> resolved absolute path (when found on disk)
   private _ocSessionsCache: Array<{ id: string; mtime: number }> = [];
+  // Connection cards (Pixel Office above the loop bar, SyntheticMem in Tools).
+  private _office?: OfficeConnection;
+  private _memory?: MemoryConnection;
+  private _ws?: WsSignal;                  // this window's loop WebSocket, from its log lines
+  private _loopBinding?: { host: string; slug: string }; // what this window's loop read at Start
+  private _lastConnections = '';           // last `connections` payload posted (skip unchanged)
+  private _officeBinding = '';             // host|agent|key hint last rendered (detects a binding change)
+  private _memoryBinding = '';
+  private _presenceTimer?: ReturnType<typeof setTimeout>;
+  private _logLine: (msg: string) => void = () => { /* set by extension.ts */ };
+  private _connChain: Promise<void> = Promise.resolve();
+  private _connQueued = false;
+  private _connForce = false;
+  private _presenceWatcher?: vscode.FileSystemWatcher;
+  private _mcpWatcher?: vscode.FileSystemWatcher;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -92,6 +139,16 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       this._context.workspaceState.get<ProviderId>(FALLBACK_PROVIDER_KEY) ?? 'opencode-cli';
     this._fallbackProviderEnabled =
       this._context.workspaceState.get<boolean>(FALLBACK_ENABLED_KEY) ?? false;
+    this._context.subscriptions.push(
+      onSignIn((event) => this._onSignInEvent(event)),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        // A different first folder is a different office binding.
+        this._ws = undefined;
+        if (this._view) { this._startWatcher(); }
+        this._refreshTasks();
+        void this.refreshConnections(true);
+      }),
+    );
   }
 
   get selectedProvider(): ProviderId { return this._selectedProvider; }
@@ -106,6 +163,10 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = buildHtml(webviewView.webview);
 
     webviewView.webview.onDidReceiveMessage(async (msg) => {
+      if (msg && CONNECTION_COMMANDS.has(msg.command)) {
+        await handleConnectionMessage(msg, this._connectionDeps());
+        return;
+      }
       switch (msg.command) {
         case 'setProvider':              this.setProvider(msg.provider as ProviderId); break;
         case 'setFallbackProvider':       this.setFallbackProvider(msg.provider as ProviderId); break;
@@ -124,10 +185,38 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // provider (set during a rate-limit) would be written to disk as the
           // real provider and survive relaunch. Always keep the persisted value.
           // The `_explicit` marker always comes from disk, never the webview copy.
-          const incoming = msg.settings as AutodevSettings;
-          const next: AutodevSettings = keepExplicitMarker(prev, { ...prev, ...incoming, provider: prev.provider });
+          // The webview holds masked secrets (secretMasking.ts). The office
+          // binding never comes from the post: it stays as on disk, and the
+          // invite-link field only decides keep / bind a new link / disconnect.
+          const incoming = (msg.settings ?? {}) as AutodevSettings;
+          let plan: ReturnType<typeof planSettingsSave<AutodevSettings>>;
+          try {
+            plan = planSettingsSave(prev, incoming, { fromForm: msg.fromForm === true });
+          } catch (err) {
+            if (err instanceof MaskedInputError) {
+              // Nothing is saved; the message shows under the field.
+              this._view?.webview.postMessage({ command: 'settingsFieldError', field: err.field, error: err.message });
+              break;
+            }
+            throw err;
+          }
+          let binding = plan.binding;
+          // A folder the AutoDev app manages keeps the app's office binding.
+          if (binding.kind !== 'keep' && this._office?.managed && this._office.connected) {
+            binding = { kind: 'keep' };
+            vscode.window.showWarningMessage('AutoDev: The AutoDev app runs this folder\'s office connection. The invite link was not changed.');
+          }
+          const next: AutodevSettings = keepExplicitMarker(prev, { ...plan.next, provider: prev.provider });
           saveSettings(next);
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+          if (root && binding.kind === 'bind') {
+            try {
+              await this._bindInviteLink(root, binding.wsUrl);
+            } catch (err) {
+              const error = redactOAuthText(err instanceof Error ? err.message : String(err));
+              this._view?.webview.postMessage({ command: 'settingsFieldError', field: 'wsUrl', error: `Could not use that invite link: ${error}` });
+            }
+          }
           // A changed "resume session" toggle is the user's choice: mark it
           // explicit so the loop's one-time resumeSession migration never flips it.
           if (root && incoming && 'resumeSession' in incoming) {
@@ -143,12 +232,15 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // _push already suppresses the banner (pushes cozempicInstalled:true).
           this._refreshCozempic();
           this._push();
+          void this.refreshConnections(true);
           vscode.window.showInformationMessage('AutoDev: Settings saved.');
+          // A cleared invite link means Disconnect (it asks first, then unbinds).
+          if (binding.kind === 'disconnect') {
+            void handleConnectionMessage({ command: 'disconnectOffice' }, this._connectionDeps());
+          }
           break;
         }
         case 'openSettings': void vscode.commands.executeCommand('autodev.openSettings'); break;
-        case 'signInOffice': void vscode.commands.executeCommand('autodev.connectOffice', 'office'); break;
-        case 'signInMemory': void vscode.commands.executeCommand('autodev.connectOffice', 'memory'); break;
         case 'openFile': {
           const filePath = msg.filePath as string;
           if (filePath) {
@@ -236,10 +328,29 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // Global Save All & Sync — full replace of user MCP entries directly
           // in <root>/.mcp.json. We no longer touch .autodev/settings.json's
           // mcpServers field (it's been retired — .mcp.json is the source).
-          const entries = (msg.entries ?? {}) as Record<string, {
+          const rootForMcp = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+          // Bearer headers and secret env values arrive masked: put the saved
+          // values back; a value pasted next to a mask is kept or refused (secretMasking.ts).
+          let entries: Record<string, {
             command?: string; args?: string[]; env?: Record<string, string>; enabled?: boolean;
             type?: string; url?: string; headers?: Record<string, string>;
           }>;
+          try {
+            // A renamed custom card's secrets are looked up under the name it was sent under.
+            const renames: Record<string, string> = {};
+            if (msg.renames && typeof msg.renames === 'object') {
+              for (const [to, from] of Object.entries(msg.renames as Record<string, unknown>)) {
+                if (typeof from === 'string' && from) { renames[to] = from; }
+              }
+            }
+            entries = restoreMaskedMcp(rootForMcp ? loadProjectUserMcp(rootForMcp) : {}, (msg.entries ?? {}) as typeof entries, renames);
+          } catch (err) {
+            if (err instanceof MaskedInputError) {
+              this._view?.webview.postMessage({ command: 'mcpFieldError', field: err.field, error: err.message });
+              break;
+            }
+            throw err;
+          }
           // Only ENABLED entries land in .mcp.json (Claude/grok read it directly and
           // ignore enabled:false). saveProjectUserMcp routes disabled ones to the
           // owner-only .autodev/mcp-disabled.json so their credentials survive.
@@ -359,68 +470,25 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'enableSyntheticmem': {
-          // Remote "permanent memory" server. Build the spec from the CLI catalog
-          // (remoteServerSpec injects the bearer key) + write + propagate EXACTLY
-          // as enableCreativeApp does — no hand-written URL, no parallel writer.
-          // The key is NEVER logged.
-          const key = String(msg.key ?? '').trim();
-          const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) {break;}
-          const entry = remoteCatalogEntry('syntheticmem');
-          if (!entry) {break;}
-          if (!key) {
-            this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: false, error: 'A key is required.' });
-            break;
-          }
-          try {
-            // A pasted key replaces any OAuth-minted secret so a later sync
-            // does not write the old bearer back. Remove revokes only when
-            // this workspace's own OAuth token is still the MCP bearer.
-            await clearMemoryOAuthSecret(this._context, root);
-            const server = remoteServerSpec(entry, key);
-            server._meta = { ...(server._meta || {}), catalogId: entry.id };
-            const user = loadProjectUserMcp(root);
-            user[entry.id] = server;
-            saveProjectUserMcp(root, user);
-            try { applyAllSkills(root); applyMcpSkills(root, loadSettings()); } catch { /* ignore */ }
-            this._syncAndPushMcp();
-            this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: true });
-            vscode.window.showInformationMessage('AutoDev: SyntheticMem memory server enabled — synced to every provider.');
-          } catch (err) {
-            this._view?.webview.postMessage({
-              command: 'syntheticmemResult', ok: false,
-              error: String(err instanceof Error ? err.message : err),
-            });
-          }
-          break;
-        }
-        case 'disableSyntheticmem': {
-          const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) {break;}
-          // Revoke the SyntheticMem key, then drop the local copy. Office
-          // agent keys are not revoked.
-          const removed = await disconnectSyntheticMem(this._context, root);
-          this._syncAndPushMcp();
-          this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: true, removed: true });
-          if (removed.warning) {
-            vscode.window.showWarningMessage(`AutoDev: SyntheticMem was removed here, but the server key was not revoked — ${removed.warning}`);
-          } else {
-            vscode.window.showInformationMessage('AutoDev: SyntheticMem memory server removed.');
-          }
+          const result = await this._enableSyntheticmem(String(msg.key ?? '').trim());
+          this._view?.webview.postMessage({ command: 'syntheticmemResult', ...result });
+          if (result.ok) { vscode.window.showInformationMessage('AutoDev: SyntheticMem memory server enabled — synced to every provider.'); }
           break;
         }
         case 'fetchSyntheticmemDemoKey': {
           // Free, anonymous 24h demo key — fetched via the CLI helper (single source
-          // of truth for the endpoint). The key is posted to the webview to fill the
-          // field, then immediately used to enable; it is NOT written to any log.
+          // of truth for the endpoint) and turned on here. The key stays in the
+          // extension: the webview only hears that it worked. Never logged.
           const entry = remoteCatalogEntry('syntheticmem');
           if (!entry) {break;}
           try {
             const demo = await fetchRemoteDemoKey(entry);
-            this._view?.webview.postMessage({
-              command: 'syntheticmemDemoKey', ok: true,
-              key: demo.key, ttlHours: demo.ttlHours ?? 24,
-            });
+            // Remember which key is the demo one (a hash, not the key) so the
+            // card can say it expires. A pasted key never matches it.
+            await this._context.workspaceState.update(MEMORY_DEMO_STATE_KEY, demoMarkerFor(demo.key, demo.ttlHours, Date.now()));
+            const enabled = await this._enableSyntheticmem(demo.key);
+            if (!enabled.ok) { throw new Error(enabled.error || 'Could not turn on the demo key.'); }
+            this._view?.webview.postMessage({ command: 'syntheticmemDemoKey', ok: true, ttlHours: demo.ttlHours ?? 24 });
           } catch (err) {
             this._view?.webview.postMessage({
               command: 'syntheticmemDemoKey', ok: false,
@@ -537,8 +605,17 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         case 'testMcpEmail': {
           // Live test: spawn the actual mcp-email-server with the form env,
           // run init + tools/list + an IMAP-reading tool, post result back.
-          const env = (msg.env ?? {}) as Record<string, string>;
           const view = this._view;
+          // The password arrives masked: test with the saved one (or a new one pasted over the mask).
+          const testRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+          const savedEmail = testRoot ? loadProjectUserMcp(testRoot)['zerolib-email'] : undefined;
+          let env: Record<string, string>;
+          try {
+            env = restoreMaskedEnv(savedEmail?.env, (msg.env ?? {}) as Record<string, unknown>, 'zerolib-email');
+          } catch (err) {
+            view?.webview.postMessage({ command: 'mcpEmailTestResult', result: { ok: false, message: err instanceof Error ? err.message : String(err), steps: [] } });
+            break;
+          }
           (async () => {
             const r = await testEmailViaMcp(env as Parameters<typeof testEmailViaMcp>[0]);
             view?.webview.postMessage({ command: 'mcpEmailTestResult', result: r });
@@ -591,6 +668,10 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       this._watcher?.dispose(); this._watcher = undefined;
       this._sessionWatcher?.dispose(); this._sessionWatcher = undefined;
       this._settingsWatcher?.dispose(); this._settingsWatcher = undefined;
+      this._presenceWatcher?.dispose(); this._presenceWatcher = undefined;
+      this._mcpWatcher?.dispose(); this._mcpWatcher = undefined;
+      if (this._presenceTimer) { clearTimeout(this._presenceTimer); this._presenceTimer = undefined; }
+      this._lastConnections = '';
       if (this._pollTimer) { clearInterval(this._pollTimer); this._pollTimer = undefined; }
       // Clear the view reference so any late async postMessage (opencode models
       // probe, MCP install re-push, email test) no-ops instead of throwing
@@ -598,11 +679,12 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       // disposed-but-non-null view.
       this._view = undefined;
     });
-    webviewView.onDidChangeVisibility(() => { if (webviewView.visible) { this._refreshTasks(); } });
+    webviewView.onDidChangeVisibility(() => { if (webviewView.visible) { this._refreshTasks(); void this.refreshConnections(); } });
 
     this._cozempicInstalled = null; // re-check each time the panel opens
     this._startWatcher();
     this._refreshTasks();
+    void this.refreshConnections(true);
     // Defer background probes so the webview's service worker has time to
     // register before we spawn child processes that hog the event loop.
     setTimeout(() => { this._refreshCozempic(); this._probeSelectedProvider(); }, 1500);
@@ -611,12 +693,276 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   }
 
   setLoopState(state: LoopState, task?: string): void {
+    const previous = this._loopState;
     this._loopState = state;
     this._loopTask = task;
+    // A new Start reports its own WebSocket lines; a stopped loop has no socket.
+    // "removed" stays after the loop stops so the card can say why; it only
+    // counts while the binding is still that agent (connectionState wsDescribes).
+    if (previous === 'idle' && state !== 'idle') {
+      this._ws = undefined;
+      // The loop just read its binding (editor Start after the token inject,
+      // the palette Restart, /restart, or the CLI's own restart): remember it.
+      const bound = loadSettings();
+      this._loopBinding = bound.serverBaseUrl && bound.webhookSlug ? { host: bound.serverBaseUrl, slug: bound.webhookSlug } : undefined;
+    }
+    if (state === 'idle' && this._ws?.state !== 'removed') { this._ws = undefined; }
+    if (state === 'idle') { this._loopBinding = undefined; }
     // Re-read TODO.md from disk so the sidebar always reflects the latest file
     // state (e.g. a task the loop just marked done). _refreshTasks() calls _push().
     this._refreshTasks();
+    if (previous !== state) { void this.refreshConnections(); }
   }
+
+  /**
+   * Every task-loop log line passes through here (extension.ts). The loop does
+   * not expose its socket, so its WebSocket lines are the live office status.
+   */
+  noteLoopLog(line: string): void {
+    const event = classifyLoopLog(line);
+    if (!event) { return; }
+    const next = mergeWsSignal(this._ws, event);
+    if (JSON.stringify(next) === JSON.stringify(this._ws)) { return; }
+    this._ws = next;
+    void this.refreshConnections();
+  }
+
+  /**
+   * Re-read every connection source and re-render both cards. Calls made while
+   * one is queued join it. Posts only when the HTML changed, unless `force`
+   * (a user action: its optimistic spinner must clear).
+   */
+  refreshConnections(force = false): Promise<void> {
+    if (force) { this._connForce = true; }
+    if (this._connQueued) { return this._connChain; }
+    this._connQueued = true;
+    this._connChain = this._connChain
+      .then(async () => {
+        this._connQueued = false;
+        await this._postConnections();
+      })
+      .catch(() => { /* a failed read keeps the last card */ });
+    return this._connChain;
+  }
+
+  private async _postConnections(): Promise<void> {
+    const force = this._connForce;
+    this._connForce = false;
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    let office: OfficeConnection | undefined;
+    let memory: MemoryConnection | undefined;
+    if (root) {
+      office = resolveOfficeConnection(await collectOfficeSources(this._context, root, {
+        loopState: this._loopState,
+        ...(this._ws ? { ws: this._ws } : {}),
+        ...(this._loopBinding ? { loopBinding: this._loopBinding } : {}),
+      }));
+      memory = resolveMemoryConnection(await collectMemorySources(this._context, root));
+    }
+    this._office = office;
+    this._memory = memory;
+    this._noteBindingChanges(office, memory);
+    this._armPresenceTimer(office);
+    const payload = {
+      command: 'connections',
+      officeHtml: renderOfficeCard(office, latestSignIn('office'), !!root),
+      memoryHtml: renderMemoryPanel(memory, latestSignIn('memory')),
+      memoryBadgeHtml: renderMemoryBadge(memory),
+      memoryConnected: !!memory?.connected,
+      memoryHasEntry: !!memory && (memory.connected || memory.off),
+    };
+    const json = JSON.stringify(payload);
+    if (!force && json === this._lastConnections) { return; }
+    this._lastConnections = json;
+    await this._view?.webview.postMessage(payload);
+  }
+
+  /**
+   * A new binding (sign-in, pasted invite, CLI connect, Disconnect) starts
+   * clean: an old "Removed" from a stopped loop and an old sign-in error no
+   * longer describe it.
+   */
+  private _noteBindingChanges(office: OfficeConnection | undefined, memory: MemoryConnection | undefined): void {
+    const officeKey = office?.connected ? `${office.host}|${office.agentSlug}|${office.tokenHint}` : '';
+    if (officeKey !== this._officeBinding) {
+      const hadBinding = this._officeBinding !== '';
+      this._officeBinding = officeKey;
+      if (hadBinding && this._loopState === 'idle' && this._ws?.state === 'removed') { this._ws = undefined; }
+      const event = latestSignIn('office');
+      if (officeKey && event && (event.phase === 'failed' || event.phase === 'cancelled')) { clearSignIn('office'); }
+    }
+    const memoryKey = memory?.connected ? `${memory.host}|${memory.tokenHint}` : '';
+    if (memoryKey !== this._memoryBinding) {
+      this._memoryBinding = memoryKey;
+      const event = latestSignIn('memory');
+      if (memoryKey && event && (event.phase === 'failed' || event.phase === 'cancelled')) { clearSignIn('memory'); }
+    }
+  }
+
+  /**
+   * "Online" from another process's presence lock ends when the lock goes
+   * stale (a crashed loop stops rewriting it, and then no file event comes).
+   * One timer for that moment, not polling.
+   */
+  private _armPresenceTimer(office: OfficeConnection | undefined): void {
+    if (this._presenceTimer) { clearTimeout(this._presenceTimer); this._presenceTimer = undefined; }
+    if (!office?.presenceUntil || !this._view) { return; }
+    const wait = Math.max(0, office.presenceUntil - Date.now()) + 1_000;
+    this._presenceTimer = setTimeout(() => {
+      this._presenceTimer = undefined;
+      void this.refreshConnections();
+    }, wait);
+  }
+
+  private _onSignInEvent(event: SignInEvent): void {
+    // The card shows a finished connection itself; only a spinner or a problem needs the event.
+    if (event.phase === 'connected' || event.phase === 'idle') { clearSignIn(event.target); }
+    // A finished office sign-in is a new binding: a stopped loop's "Removed" is about the old one.
+    if (event.phase === 'connected' && event.target === 'office' && this._loopState === 'idle') { this._ws = undefined; }
+    void this.refreshConnections(true);
+  }
+
+  private _connectionDeps(): ConnectionDeps {
+    const notConnected: OfficeConnection = {
+      connected: false, setup: 'folder', managed: false, selfHosted: false,
+      status: 'offline', statusLabel: 'Not connected', canDisconnect: false,
+      onlineElsewhere: false, canRestart: false,
+    };
+    const noMemory: MemoryConnection = { connected: false, off: false, statusLabel: 'Not connected' };
+    const loopBusy = (): boolean => taskLoopRunner.state !== 'idle';
+    const stopLoop = async (): Promise<void> => {
+      if (taskLoopRunner.state === 'running' || taskLoopRunner.state === 'paused') {
+        await vscode.commands.executeCommand('autodev.stopTaskLoop');
+      }
+      // The stop tells the office "offline" before it closes the socket. Bounded wait.
+      for (let waited = 0; loopBusy() && waited < 10_000; waited += 200) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      if (loopBusy()) { this._logLine(`Office: the loop is still ${taskLoopRunner.state} after 10 s; going on.`); }
+    };
+    return {
+      workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+      runConnect: (mode) => vscode.commands.executeCommand('autodev.connectOffice', mode),
+      pickOfficeMode: async (current) => {
+        const picked = await vscode.window.showQuickPick(switchOfficeChoices(current), {
+          title: 'AutoDev: Switch office',
+          placeHolder: 'Sign in again, or connect this folder to another office',
+          ignoreFocusOut: true,
+        });
+        return picked?.mode;
+      },
+      cancelSignIn: () => cancelOAuthSignIn(),
+      office: async () => {
+        await this.refreshConnections();
+        return this._office ?? notConnected;
+      },
+      openExternal: (url) => vscode.env.openExternal(vscode.Uri.parse(url)),
+      confirm: async (message, detail, action) => {
+        const picked = await vscode.window.showWarningMessage(message, { modal: true, detail }, action);
+        return picked === action;
+      },
+      loopActive: loopBusy,
+      stopLoop,
+      restartLoop: async () => {
+        await stopLoop();
+        if (loopBusy()) { return; }
+        // Start injects this workspace's OAuth record and reads the current binding.
+        await vscode.commands.executeCommand('autodev.startTaskLoop');
+      },
+      memory: async () => {
+        await this.refreshConnections();
+        return this._memory ?? noMemory;
+      },
+      memoryKept: async () => { this._push(); },
+      checkDisconnect: (root) => {
+        try { planOfficeUnbind(root); return undefined; }
+        catch (err) { return err instanceof Error ? err.message : String(err); }
+      },
+      disconnectOffice: async (root) => {
+        const result = await disconnectOffice(this._context, root);
+        this._ws = undefined;
+        return result;
+      },
+      disconnectMemory: async (root) => {
+        const removed = await disconnectSyntheticMem(this._context, root);
+        await this._context.workspaceState.update(MEMORY_DEMO_STATE_KEY, undefined);
+        return removed;
+      },
+      afterMemoryRemoved: async () => {
+        await this._syncAndPushMcpAsync();
+        this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: true, removed: true });
+      },
+      refresh: () => this.refreshConnections(true),
+      notify: (kind, text) => {
+        if (kind === 'error') { void vscode.window.showErrorMessage(text); }
+        else if (kind === 'warn') { void vscode.window.showWarningMessage(text); }
+        else { void vscode.window.showInformationMessage(text); }
+      },
+    };
+  }
+
+  /**
+   * Turn SyntheticMem on with `key`. Remote server spec from the CLI catalog
+   * (remoteServerSpec injects the bearer), written and synced exactly as
+   * enableCreativeApp does. MASKED_SECRET means "the key already saved here":
+   * the saved entry is switched back on and this workspace's OAuth record is
+   * kept, so a later Disconnect can still revoke that key. A different key
+   * replaces the OAuth record. The key is never logged.
+   */
+  private async _enableSyntheticmem(key: string): Promise<{ ok: boolean; error?: string; field?: string }> {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const entry = remoteCatalogEntry('syntheticmem');
+    if (!root || !entry) { return { ok: false, error: 'Open a folder first.' }; }
+    if (!key) { return { ok: false, error: 'A key is required.' }; }
+    if (key !== MASKED_SECRET && key.includes('•')) {
+      // Typed or pasted next to the mask: keep the new key if that part is one, never the mix.
+      try { key = resolveSecretInput(key, undefined, isBareToken, 'mcpSynthmem_key', 'The agent key') ?? ''; }
+      catch (err) { return { ok: false, error: err instanceof Error ? err.message : String(err) }; }
+    }
+    try {
+      const user = loadProjectUserMcp(root);
+      if (key === MASKED_SECRET) {
+        const saved = user[entry.id];
+        if (!saved) { return { ok: false, error: 'No key is saved here. Sign in, paste a key, or get a demo key.' }; }
+        const { enabled: _wasOff, ...on } = saved as typeof saved & { enabled?: boolean };
+        void _wasOff;
+        user[entry.id] = on;
+      } else {
+        let stored: ReturnType<typeof parseStoredMemoryToken>;
+        try { stored = parseStoredMemoryToken(await this._context.secrets.get(memorySecretKey(root))); } catch { stored = undefined; }
+        const ownSignIn = !!stored && stored.accessToken === key;
+        // A pasted key replaces this workspace's OAuth record so a later sync
+        // does not write the old bearer back.
+        if (!ownSignIn) { await clearMemoryOAuthSecret(this._context, root); }
+        const server = remoteServerSpec(entry, key);
+        if (ownSignIn && stored) { server.url = stored.mcpUrl; }
+        server._meta = { ...(server._meta || {}), catalogId: entry.id };
+        user[entry.id] = server;
+      }
+      saveProjectUserMcp(root, user);
+      try { applyAllSkills(root); applyMcpSkills(root, loadSettings()); } catch { /* ignore */ }
+      this._syncAndPushMcp();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err instanceof Error ? err.message : err) };
+    }
+  }
+
+  /**
+   * Bind a new invite link typed in Settings, with the same CLI connect code
+   * a pasted link uses. It is not an OAuth token: drop this workspace's OAuth
+   * record (not revoked) so the next Start does not write that key back.
+   */
+  private async _bindInviteLink(root: string, wsUrl: string): Promise<void> {
+    applyWsUrl(root, wsUrl, { reenableOfficeMcp: true });
+    if (clearOfficeMcpOptOut(root)) { ConfigManager.syncProjectMcpServers(root); }
+    await clearCurrentOfficeSecret(this._context, root);
+    await this._context.workspaceState.update(OFFICE_WEB_HINT_STATE_KEY, undefined);
+    protectCredentialCopies(root);
+  }
+
+  /** extension.ts passes its output-channel logger. */
+  setLogger(log: (msg: string) => void): void { this._logLine = log; }
 
   setClaudeActivity(activity: string | undefined): void {
     this._claudeActivity = activity;
@@ -658,7 +1004,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   get fallbackProvider(): ProviderId { return this._fallbackProvider; }
   get fallbackProviderEnabled(): boolean { return this._fallbackProviderEnabled; }
 
-  refresh(): void { this._refreshTasks(); }
+  refresh(): void { this._refreshTasks(); void this.refreshConnections(true); }
 
   private _addTask(text: string): void {
     if (!text.trim()) { return; }
@@ -730,9 +1076,29 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     this._settingsWatcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(root, '{.autodev/settings.json,.vscode/autodev.json}')
     );
-    const settingsNotify = () => this._push();
+    const settingsNotify = () => { this._push(); void this.refreshConnections(); };
     this._settingsWatcher.onDidChange(settingsNotify);
     this._settingsWatcher.onDidCreate(settingsNotify);
+    this._settingsWatcher.onDidDelete(settingsNotify);
+
+    // Connection sources other tools write: the loop's live-presence lock
+    // (another window, a terminal `autodev start`, the AutoDev app) and the
+    // MCP files `autodev mcp add syntheticmem` edits. Events only, no polling.
+    const connectionsNotify = () => { void this.refreshConnections(); };
+    this._presenceWatcher?.dispose();
+    this._presenceWatcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(root, '.autodev/ws-presence.lock')
+    );
+    this._presenceWatcher.onDidChange(connectionsNotify);
+    this._presenceWatcher.onDidCreate(connectionsNotify);
+    this._presenceWatcher.onDidDelete(connectionsNotify);
+    this._mcpWatcher?.dispose();
+    this._mcpWatcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(root, '{.mcp.json,.autodev/mcp-disabled.json}')
+    );
+    this._mcpWatcher.onDidChange(connectionsNotify);
+    this._mcpWatcher.onDidCreate(connectionsNotify);
+    this._mcpWatcher.onDidDelete(connectionsNotify);
 
     // Fallback: check TODO.md mtime every 30 s and refresh if it changed
     // externally (e.g. edited in another editor or by a script). This catches
@@ -836,6 +1202,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     }
     invalidateMcpInstallCache();
     this._push();
+    void this.refreshConnections();
     this._refreshMcpInstall(); // re-probe in background, push when done
   }
 
@@ -963,7 +1330,8 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     // mcpServers are sourced from <root>/.mcp.json (the official MCP file),
     // NOT .autodev/settings.json. The settings file no longer carries them.
     const userMcp = root ? loadProjectUserMcp(root) : {};
-    settings.mcpServers = userMcp;
+    // Bearer keys stay in the extension; the webview gets a mask (secretMasking.ts).
+    settings.mcpServers = maskMcpForWebview(userMcp);
     const allMcp = [
       ...DEFAULT_MCP_SERVERS.map(s => ({ name: s.name, command: s.command, args: s.args })),
       ...Object.entries(userMcp).map(([n, e]) => ({ name: n, command: e.command, args: e.args ?? [] })),
@@ -1012,7 +1380,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       loopState: this._loopState,
       loopTask: this._loopTask,
       claudeActivity: this._claudeActivity,
-      settings,
+      // The office key and invite URL stay in the extension: masked, plus "is set" flags.
+      settings: maskSettingsForWebview(settings),
+      secretsSet: settingsSecretFlags(settings),
       sessionId,
       sessionName: (root && sessionId) ? (getSessionName(root, sessionId) ?? null) : null,
       availableSessions,
@@ -1048,7 +1418,7 @@ function buildHtml(webview: vscode.Webview): string {
   content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AutoDev</title>
-<style nonce="${nonce}">${sidebarCss}${mcpConfigCss}</style>
+<style nonce="${nonce}">${sidebarCss}${mcpConfigCss}${connectionCardsCss}</style>
 </head>
 <body>
 <div id="sidebarLoader" class="sidebar-loader"></div>
@@ -1142,6 +1512,7 @@ ${PERIODIC_ACTIONS.map(a => `
   <button class="new-session-btn" id="renameSaveBtn">Save</button>
   <button class="new-session-btn" id="renameCancelBtn">&#x2715;</button>
 </div>
+${officeCardHtml}
 <div class="loop-bar">
   <span class="loop-status" id="loopStatus">&#9711; Idle</span>
   <button class="loop-btn" id="loopBtn">&#9654; Start</button>
@@ -1493,6 +1864,7 @@ ${tasksPanelScript}
 ${profilePanelScript}
 ${settingsPanelScript}
 ${mcpConfigScript}
+${connectionCardsScript}
 
 document.getElementById('tabTasks').addEventListener('click',function(){showTab('tasks');});
 document.getElementById('tabMcp').addEventListener('click',function(){showTab('mcp');});
@@ -1523,6 +1895,12 @@ window.addEventListener('message',function(e){
     window.renderSyntheticmemDemoKey(msg);
   } else if(msg.command==='syntheticmemResult' && typeof window.renderSyntheticmemResult==='function'){
     window.renderSyntheticmemResult(msg);
+  } else if(msg.command==='connections'){
+    renderConnections(msg);
+  } else if(msg.command==='settingsFieldError'){
+    window.renderSettingsFieldError(msg);
+  } else if(msg.command==='mcpFieldError'){
+    if(typeof setMcpStatus==='function'){ setMcpStatus('error', msg.error || 'Not saved.'); }
   } else if(msg.command==='opencodeModels'){
     var dl=document.getElementById('ocModelDatalist');
     if(dl){

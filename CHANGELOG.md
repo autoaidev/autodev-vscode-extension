@@ -2,6 +2,23 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [Unreleased]
+
+### Added
+- **Pixel Office card in the sidebar, above the Start button.** Not connected: one line of help, **Sign in** (app.pixeloffice.org), **Self-hosted…** and **Paste invite link**. Connected: the office, the agent, the server, a masked key hint (`agt_…9f2c`, never the key) and the live status (Online, Connecting…, Offline), with **Open office**, **Switch office** and **Disconnect**. Disconnect asks first, stops a running loop, then removes this folder's office binding, its OAuth secret and the office MCP entry. The agent's key is not revoked; the agent stays in the office.
+- **"Already connected" detection from every source:** `.autodev/settings.json` (written by `autodev connect`, a pasted invite or the CLI), the OAuth secret in SecretStorage, attached folders and office character folders run by the AutoDev app, and the live connection (this window's loop, or another AutoDev process's presence lock). When sources disagree the card shows the key the loop really uses. Folders the AutoDev app manages show their office but leave Switch and Disconnect to the app.
+- **SyntheticMem shows when it is connected.** With a sign-in or a key it says "Connected as <agent>" with a masked key hint and Disconnect, instead of asking you to sign in again. A free demo key says when it expires. The header shows Connected, Demo key or Off.
+- **Feedback at the button.** Sign-in shows a spinner and a Cancel link while the browser is open, then a clear message and **Try again** after a cancel or a timeout.
+- **The card tells you when the running agent is behind.** After switching office while the agent runs, the card says **Restart to switch** and offers **Restart agent**. Switch office asks first, then restarts the agent in the new office. A key the office refuses (401/403) shows **Key rejected** with **Sign in again**.
+
+### Changed
+- The office invite link, the office key, and MCP headers and env values with secret names (the same rules as the deployer: `API_KEY`, `*_TOKEN`, `*_PASSWORD`, `DB_PASS`, `*_PWD`, `*_CREDENTIALS`, `SESSION_COOKIE`, `*_DSN`, …; not `SORT_KEY`, `PRIMARY_KEY`, `CACHE_KEY`, or a number under `MAX_TOKENS`) no longer reach the sidebar webview: it gets a masked value, and saving the mask keeps the saved value. A masked field selects all when you click it. Text typed or pasted next to the mask keeps only the new value, or the field shows what to fix; a mix is never saved. Values that were never masked are saved exactly as typed, and a renamed custom MCP server keeps its hidden keys. The free demo key is turned on by the extension itself.
+- Settings: a new invite link binds with the same connect code as Paste invite link, and clearing a saved link runs Disconnect (which asks first). Settings saves never write the office binding fields themselves.
+- Folders the AutoDev app manages keep their office binding: the Connect command, the Settings tab's sign-in button and the invite-link field leave them alone.
+- Disconnect checks `settings.json` first and replaces it in one step. A file with comments or one that does not parse is left as it is, with the keys to remove by hand, and the sign-in is kept.
+- Disconnect for SyntheticMem asks first and says whether it revokes the key. **Turn on** keeps the sign-in record, so a later Disconnect can still revoke it.
+- The loop row says **Not running** and **Running — waiting for tasks…**, in the card's words.
+
 ## [1.0.395] — 2026-12-22
 
 ### Changed

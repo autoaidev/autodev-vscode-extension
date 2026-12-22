@@ -16,9 +16,11 @@ export const settingsPanelHtml = `
   <code style="font-size:11px">pip install cozempic</code> then <code style="font-size:11px">cozempic init</code>
 </div>
   <div class="cfg-section">Office (team dashboard)</div>
-  <div style="font-size:11px;color:var(--vscode-descriptionForeground);line-height:1.5;margin-bottom:6px">Working solo? Leave this blank &mdash; it only connects the agent to a shared Pixel Office for team runs. Sign in in the browser, or paste the full invite link (the whole <code style="font-size:10px">wss://&hellip;</code> URL) below.</div>
+  <div style="font-size:11px;color:var(--vscode-descriptionForeground);line-height:1.5;margin-bottom:6px">Working solo? Leave this blank &mdash; it only connects the agent to a shared Pixel Office for team runs. Sign in in the browser, or paste the full invite link (the whole <code style="font-size:10px">wss://&hellip;</code> URL) below. The Pixel Office card above the Start button shows which office this folder is connected to.</div>
   <div style="margin-bottom:8px"><button class="cfg-save" id="signInOfficeBtn" type="button">Sign in to Pixel Office</button></div>
-  <div class="cfg-field"><label class="cfg-label">Office invite link</label><input class="cfg-input" id="cfg_wsUrl" placeholder="Paste your Office invite link…"></div>
+  <div class="cfg-field"><label class="cfg-label" for="cfg_wsUrl">Office invite link</label><input class="cfg-input" id="cfg_wsUrl" type="password" autocomplete="off" placeholder="Paste your Office invite link…"></div>
+  <div class="cfg-saved-hint sm-hidden" id="cfg_wsUrl_saved">An invite link is saved. Paste a new one to replace it. To remove it, use Disconnect on the Pixel Office card (clearing this field asks the same).</div>
+  <div class="cfg-field-error sm-hidden" id="cfg_wsUrl_error" role="alert"></div>
   <div class="cfg-section">Discord</div>
   <div class="cfg-field"><label class="cfg-label">Bot Token</label><input class="cfg-input" id="cfg_discordToken" type="password" placeholder="Bot token"></div>
   <div class="cfg-field"><label class="cfg-label">Channel ID</label><input class="cfg-input" id="cfg_discordChannelId" placeholder="123456789"></div>
@@ -139,6 +141,9 @@ function populateSettings(s){
   ['wsUrl','discordToken','discordChannelId','discordOwners','todoPath'].forEach(function(k){
     setSettingValue(document.getElementById('cfg_'+k), s[k]||'');
   });
+  // The saved invite link arrives masked; saving the mask keeps it unchanged.
+  var wsSaved=document.getElementById('cfg_wsUrl_saved');
+  if(wsSaved){ wsSaved.classList.toggle('sm-hidden', !(state.secretsSet && state.secretsSet.wsUrl)); }
   setSettingValue(document.getElementById('cfg_loopInterval'), s.loopInterval!==undefined?s.loopInterval:30);
   setSettingValue(document.getElementById('cfg_taskTimeoutMinutes'), s.taskTimeoutMinutes!==undefined?s.taskTimeoutMinutes:30);
   setSettingValue(document.getElementById('cfg_taskCheckInMinutes'), s.taskCheckInMinutes!==undefined?s.taskCheckInMinutes:20);
@@ -255,7 +260,8 @@ document.getElementById('saveSettingsBtn').addEventListener('click',function(){
     todoPath:document.getElementById('cfg_todoPath').value,
     copilotGithubToken:(state.settings&&state.settings.copilotGithubToken)||'',
   };
-  vscode.postMessage({command:'saveSettings',settings:s});
+  // fromForm: only this Save reads the invite-link field (keep / new link / cleared = Disconnect).
+  vscode.postMessage({command:'saveSettings',settings:s,fromForm:true});
   // The current field values are now the persisted source of truth, so drop the
   // dirty flags — subsequent state pushes may freely repopulate the form again.
   clearSettingsDirty();

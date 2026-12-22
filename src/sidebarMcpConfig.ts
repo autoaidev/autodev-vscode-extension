@@ -193,22 +193,28 @@ export const mcpConfigHtml = `
 
   <!-- ── SyntheticMem (remote · permanent agent memory) ──────────────────── -->
   <div class="cfg-section">Hosted memory</div>
-  <div style="font-size:11px;color:var(--vscode-descriptionForeground);line-height:1.5;margin:0 0 8px">Optional. Give this agent permanent, provenance-aware memory + semantic recall over a remote MCP server.</div>
+  <div class="mcp-help">Optional. Give this agent permanent, provenance-aware memory + semantic recall over a remote MCP server.</div>
   <div id="mcpAcc_syntheticmem" class="mcp-acc">
     <div class="mcp-acc-head" data-acc="syntheticmem">
       <input type="checkbox" id="mcpSynthmem_enabled" title="Include SyntheticMem in synced provider configs">
       <span class="mcp-acc-title">SyntheticMem <span class="mcp-acc-sub">permanent agent memory · remote MCP</span></span>
+      <span id="mcpSynthmem_badge"></span>
       <span class="mcp-acc-chev">&#9656;</span>
     </div>
     <div class="mcp-acc-body">
-      <div class="mcp-help">Permanent, provenance-aware memory for your agent (<code style="font-size:11px">syntheticmem.com</code>). Sign in, paste a key, or grab a free 24h demo key — no signup. <a href="https://syntheticmem.com/app" target="_blank" style="color:var(--vscode-textLink-foreground)">Register for a permanent key →</a></div>
-      <div class="cfg-field"><label class="cfg-label">Agent key <small style="opacity:.6">(agt_…)</small></label><input class="cfg-input" id="mcpSynthmem_key" type="password" placeholder="agt_…"></div>
-      <div class="mcp-card-actions" style="justify-content:space-between;gap:6px">
-        <button class="mcp-install-btn" id="mcpSynthmem_signInBtn" style="padding:4px 10px;font-size:11px">Sign in</button>
-        <button class="mcp-install-btn" id="mcpSynthmem_demoBtn" style="padding:4px 10px;font-size:11px">Get a free 24h demo key</button>
-        <button class="mcp-remove-btn" id="removeMcpSynthmemBtn">Remove</button>
+      <!-- Connected summary, or Sign in with its spinner / error. Rendered by the extension (sidebarConnectionCards.ts). -->
+      <div id="mcpSynthmem_conn"></div>
+      <div id="mcpSynthmem_form">
+        <div class="mcp-help">Paste an agent key, or grab a free 24h demo key — no signup. <a class="sm-anchor" href="https://syntheticmem.com/app" target="_blank">Register for a permanent key →</a></div>
+        <div class="cfg-field"><label class="cfg-label" for="mcpSynthmem_key">Agent key <small class="sm-key-hint">(agt_…)</small></label><input class="cfg-input" id="mcpSynthmem_key" type="password" placeholder="agt_…" autocomplete="off"></div>
+        <div class="sm-saved sm-hidden" id="mcpSynthmem_saved">A key is saved for this folder. Paste a new one to replace it.</div>
+        <div class="mcp-card-actions">
+          <button class="mcp-install-btn" id="mcpSynthmem_useKeyBtn">Use this key</button>
+          <button class="mcp-install-btn" id="mcpSynthmem_demoBtn">Get a free 24h demo key</button>
+          <button class="mcp-remove-btn" id="removeMcpSynthmemBtn">Remove</button>
+        </div>
       </div>
-      <div id="mcpSynthmem_status" style="font-size:11px;margin-top:6px;min-height:14px;color:var(--vscode-descriptionForeground)"></div>
+      <div id="mcpSynthmem_status"></div>
     </div>
   </div>
 
@@ -392,7 +398,8 @@ function populateMcp(s, defaults){
   _setCheck('mcpEmail_receiveTasks', _parseBool(menv.AUTODEV_EMAIL_RECEIVE_TASKS, false));
   _setVal('mcpEmail_allowedSenders', menv.AUTODEV_EMAIL_ALLOWED_SENDERS || '');
 
-  // SyntheticMem (remote) — pull the bearer key from headers.Authorization if present.
+  // SyntheticMem (remote). The extension sends the saved key masked (secretMasking.ts);
+  // posting the mask back means "keep the saved key".
   const synth = userMcp[RESERVED_MCP.syntheticmem];
   const synthHeaders = (synth && synth.headers) || {};
   const synthAuth = String(synthHeaders.Authorization || synthHeaders.authorization || '');
@@ -400,7 +407,10 @@ function populateMcp(s, defaults){
   const synthOn = !!synth && synth.enabled !== false;
   _setCheck('mcpSynthmem_enabled', synthOn);
   _setAccDisabled('mcpAcc_syntheticmem', !synthOn);
-  _setVal('mcpSynthmem_key', synthKey);
+  const keyEl = document.getElementById('mcpSynthmem_key');
+  if(keyEl && document.activeElement !== keyEl){ keyEl.value = synthKey; }
+  const savedEl = document.getElementById('mcpSynthmem_saved');
+  if(savedEl){ savedEl.classList.toggle('sm-hidden', !synthKey); }
 
   // Custom cards — show only entries NOT managed by preset accordions.
   const filtered = {};
@@ -536,6 +546,9 @@ function _renderOneCustomCard(name, entry){
   var envLines = Object.keys(entry.env || {}).map(function(k){ return k+'='+(entry.env[k]||''); }).join('\\n');
   var card = document.createElement('div');
   card.className = 'mcp-acc mcp-custom-card' + (enabled ? '' : ' disabled');
+  // The name the extension sent this server under: its masked secrets are
+  // restored by this identity even after a rename (saveMcpBulk renames).
+  card.setAttribute('data-orig-name', name);
   card.innerHTML =
     '<div class="mcp-acc-head" data-acc-custom="1">'
     + '<input type="checkbox"'+(enabled?' checked':'')+'>'
@@ -578,6 +591,18 @@ function _renderCustomCards(entries){
     container.appendChild(_renderOneCustomCard(name, entries[name]));
   });
   _updateCustomCount();
+}
+
+// { postedName: nameItWasSentUnder } for renamed custom cards.
+function _gatherCustomRenames(){
+  var out = {};
+  document.querySelectorAll('#mcpCustomCards .mcp-custom-card').forEach(function(card){
+    var orig = card.getAttribute('data-orig-name');
+    var nameInp = card.querySelector('.mcp-custom-name-inp');
+    var name = nameInp ? String(nameInp.value||'').trim() : '';
+    if(orig && name && name !== orig) out[name] = orig;
+  });
+  return out;
 }
 
 function _gatherCustomCards(){
@@ -839,15 +864,14 @@ function _applySyntheticmem(){
 
 // The extension posts back the fetched demo key — fill the (password) field and
 // enable in one go. The key is a 24h ephemeral demo key.
+// The extension fetched the demo key and turned SyntheticMem on with it; the key itself stays there.
 window.renderSyntheticmemDemoKey = function(msg){
   if(!msg) return;
   if(!msg.ok){ _setSynthStatus('error', 'Could not get a demo key: ' + esc(msg.error||'unknown error')); return; }
-  _setVal('mcpSynthmem_key', msg.key || '');
   var cb = document.getElementById('mcpSynthmem_enabled');
   if(cb) cb.checked = true;
   _setAccDisabled('mcpAcc_syntheticmem', false);
   _setSynthStatus('ok', 'Got a free demo key (expires in ~' + (msg.ttlHours||24) + 'h). Register at syntheticmem.com/app to keep memories permanently.');
-  if(msg.key){ vscode.postMessage({command:'enableSyntheticmem', key: msg.key}); }
 };
 
 // Reflect the result of an enable/disable so the user gets feedback at the button.
@@ -877,7 +901,7 @@ function _bindMcpEvents(){
     try { entries = _gatherMcpEntries(); }
     catch(err){ setMcpStatus('error', String(err && err.message ? err.message : err)); return; }
     setMcpStatus('', 'Saving…');
-    vscode.postMessage({command:'saveMcpBulk', entries: entries});
+    vscode.postMessage({command:'saveMcpBulk', entries: entries, renames: _gatherCustomRenames()});
   }
 
   const jEn = document.getElementById('mcpJira_enabled');
@@ -903,10 +927,14 @@ function _bindMcpEvents(){
       else { _setAccDisabled('mcpAcc_syntheticmem', true); _setSynthStatus('', 'Removing…'); vscode.postMessage({command:'disableSyntheticmem'}); }
     });
   }
-  const smSignIn = document.getElementById('mcpSynthmem_signInBtn');
-  if(smSignIn){
-    smSignIn.addEventListener('click', function(){
-      vscode.postMessage({command:'signInMemory'});
+  // "Use this key": turn the server on with the key in the field (same path as ticking the box).
+  const smUseKey = document.getElementById('mcpSynthmem_useKeyBtn');
+  if(smUseKey){
+    smUseKey.addEventListener('click', function(){
+      const cb = document.getElementById('mcpSynthmem_enabled');
+      if(cb) cb.checked = true;
+      _setAccDisabled('mcpAcc_syntheticmem', false);
+      _applySyntheticmem();
     });
   }
   const smDemo = document.getElementById('mcpSynthmem_demoBtn');
@@ -971,6 +999,7 @@ function _bindMcpEvents(){
     const container = document.getElementById('mcpCustomCards');
     if(!container) return;
     const card = _renderOneCustomCard('new-mcp-server', {command:'uvx', args:[], env:{}});
+    card.removeAttribute('data-orig-name'); // a new server has no saved secrets
     card.classList.add('open');
     container.appendChild(card);
     _updateCustomCount();
