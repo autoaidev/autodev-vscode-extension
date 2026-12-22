@@ -12,7 +12,8 @@ All notable changes to AutoAIDev are documented here.
 - **The card tells you when the running agent is behind.** After switching office while the agent runs, the card says **Restart to switch** and offers **Restart agent**. Switch office asks first, then restarts the agent in the new office. A key the office refuses (401/403) shows **Key rejected** with **Sign in again**.
 
 ### Changed
-- The office invite link, the office key and the SyntheticMem key no longer reach the sidebar webview: it gets a masked value, and saving the mask keeps the saved value. The free demo key is turned on by the extension itself.
+- The office invite link, the office key, MCP bearer keys and secret-looking MCP env values (`*_KEY`, `*_TOKEN`, `*PASSWORD*`, `*SECRET*`, e.g. the Jira token and the e-mail password) no longer reach the sidebar webview: it gets a masked value, and saving the mask keeps the saved value. A masked field selects all when you click it. Text typed or pasted next to the mask keeps only the new value, or the field shows what to fix; a mix is never saved. The free demo key is turned on by the extension itself.
+- Settings: a new invite link binds with the same connect code as Paste invite link, and clearing a saved link runs Disconnect (which asks first). Settings saves never write the office binding fields themselves.
 - Folders the AutoDev app manages keep their office binding: the Connect command, the Settings tab's sign-in button and the invite-link field leave them alone.
 - Disconnect checks `settings.json` first and replaces it in one step. A file with comments or one that does not parse is left as it is, with the keys to remove by hand, and the sign-in is kept.
 - Disconnect for SyntheticMem asks first and says whether it revokes the key. **Turn on** keeps the sign-in record, so a later Disconnect can still revoke it.

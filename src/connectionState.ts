@@ -230,6 +230,8 @@ export interface OfficeSources {
   officeFolder?: { officeSlug: string };
   loopState: LoopStateLike;
   ws?: WsSignal;
+  /** The binding this window's loop read at Start (base URL and agent endpoint). */
+  loopBinding?: { host: string; slug: string };
   presence?: PresenceInfo;
   selfPid: number;
   now: number;
@@ -442,8 +444,11 @@ function liveStatus(src: OfficeSources, binding: Binding | undefined, setup: Off
     if (src.loopState === 'stopping') {
       return live('connecting', 'Going offline…');
     }
-    if (src.ws && !ws) {
-      // The loop read settings at Start; its socket is still the previous binding.
+    // The loop read its binding once, at Start. Its socket's own lines say which
+    // binding it uses; before the first line (or for HTTP polling, which logs
+    // none) the binding it read at Start does.
+    const running = src.ws?.slug || src.ws?.host ? src.ws : src.loopBinding;
+    if ((src.ws && !ws) || (running && !wsDescribes(running as WsSignal, binding))) {
       return live('stale', 'Restart to switch', 'The agent is still online with the previous office. Restart it to use this one.');
     }
     if (ws?.state === 'rejected') {
@@ -555,6 +560,7 @@ export function webHintFromSetupUrl(setupUrl: string, endpoint: string): OfficeW
 export interface OfficeLiveInput {
   loopState: LoopStateLike;
   ws?: WsSignal;
+  loopBinding?: { host: string; slug: string };
   now?: number;
   selfPid?: number;
   /** Home directory for the default office roots (tests). */
@@ -610,6 +616,7 @@ export async function collectOfficeSources(
     ...(() => { const f = detectOfficeFolder(root, live.home); return f ? { officeFolder: f } : {}; })(),
     loopState: live.loopState,
     ...(live.ws ? { ws: live.ws } : {}),
+    ...(live.loopBinding ? { loopBinding: live.loopBinding } : {}),
     ...(presence ? { presence } : {}),
     selfPid: live.selfPid ?? process.pid,
     now: live.now ?? Date.now(),

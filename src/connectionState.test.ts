@@ -627,3 +627,20 @@ test('collectOfficeSources: a JSONC settings.json is not writable, so OAuth does
   assert.equal(conn.source, 'settings');
   assert.equal(conn.agentSlug, 'alice');
 });
+
+test('Restart to switch also before the loop logs a WebSocket line, and for HTTP polling', () => {
+  const settings = { wsUrl: wsUrl('app.pixeloffice.org', token(), 'carol') };
+  // Started with bob, switched to carol, no WS line yet.
+  const early = resolveOfficeConnection(sources({ settings, loopState: 'running', loopBinding: { host: 'wss://app.pixeloffice.org/ws', slug: 'bob' } }));
+  assert.equal(early.status, 'stale');
+  // Started with carol: just connecting.
+  const same = resolveOfficeConnection(sources({ settings, loopState: 'running', loopBinding: { host: 'wss://app.pixeloffice.org/ws', slug: 'carol' } }));
+  assert.equal(same.status, 'connecting');
+  // HTTP polling logs no WS lines: the binding read at Start decides.
+  const polling = { serverBaseUrl: 'https://office.example', serverApiKey: token(), webhookSlug: 'carol' };
+  assert.equal(resolveOfficeConnection(sources({ settings: polling, loopState: 'running', loopBinding: { host: 'https://office.example', slug: 'bob' } })).status, 'stale');
+  assert.equal(resolveOfficeConnection(sources({ settings: polling, loopState: 'running', loopBinding: { host: 'https://office.example', slug: 'carol' } })).status, 'online');
+  // A WS line that names the binding wins over an older Start snapshot (e.g. after /restart).
+  const restarted = resolveOfficeConnection(sources({ settings, loopState: 'running', loopBinding: { host: 'wss://app.pixeloffice.org/ws', slug: 'bob' }, ws: { state: 'online', host: 'app.pixeloffice.org:443', slug: 'carol' } }));
+  assert.equal(restarted.status, 'online');
+});

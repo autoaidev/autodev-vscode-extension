@@ -41,7 +41,7 @@ interface Fake {
   confirms: Array<{ message: string; detail: string }>;
 }
 
-function fake(over: Partial<ConnectionDeps> & { officeState?: OfficeConnection; officeAfter?: OfficeConnection; memoryState?: MemoryConnection; confirmAnswer?: boolean; loop?: boolean } = {}): Fake {
+function fake(over: Partial<ConnectionDeps> & { officeState?: OfficeConnection; officeAfter?: OfficeConnection; memoryState?: MemoryConnection; confirmAnswer?: boolean; loop?: boolean; stopDuringConnect?: boolean } = {}): Fake {
   const calls: string[] = [];
   const notes: Array<[string, string]> = [];
   const confirms: Array<{ message: string; detail: string }> = [];
@@ -49,7 +49,12 @@ function fake(over: Partial<ConnectionDeps> & { officeState?: OfficeConnection; 
   let connectedOnce = false;
   const deps: ConnectionDeps = {
     workspaceRoot: () => '/work/project',
-    runConnect: (mode) => { calls.push(`connect:${mode}`); connectedOnce = true; return Promise.resolve(); },
+    runConnect: (mode) => {
+      calls.push(`connect:${mode}`);
+      connectedOnce = true;
+      if (over.stopDuringConnect) { loop = false; }
+      return Promise.resolve();
+    },
     pickOfficeMode: () => { calls.push('pick'); return Promise.resolve('paste' as SignInMode); },
     cancelSignIn: () => { calls.push('cancel'); return false; },
     office: () => Promise.resolve(connectedOnce && over.officeAfter ? over.officeAfter : (over.officeState ?? CONNECTED)),
@@ -61,6 +66,7 @@ function fake(over: Partial<ConnectionDeps> & { officeState?: OfficeConnection; 
     loopActive: () => loop,
     stopLoop: () => { calls.push('stopLoop'); loop = false; return Promise.resolve(); },
     disconnectOffice: () => { calls.push('disconnectOffice'); return Promise.resolve({ settingsChanged: true }); },
+    checkDisconnect: () => undefined,
     disconnectMemory: () => { calls.push('disconnectMemory'); return Promise.resolve({ revoked: true }); },
     afterMemoryRemoved: () => { calls.push('afterMemoryRemoved'); return Promise.resolve(); },
     refresh: () => { calls.push('refresh'); return Promise.resolve(); },
@@ -291,4 +297,19 @@ test('connectionsReady only re-renders (the webview asks once it has loaded)', a
   const f = fake();
   assert.equal(await handleConnectionMessage({ command: 'connectionsReady' }, f.deps), true);
   assert.deepEqual(f.calls, ['refresh']);
+});
+
+test('switch office: an agent stopped during the browser flow is not started again', async () => {
+  const carol: OfficeConnection = { ...CONNECTED, agentSlug: 'carol', tokenHint: 'agt_…beef' };
+  const f = fake({ loop: true, officeAfter: carol, stopDuringConnect: true });
+  await handleConnectionMessage({ command: 'switchOffice' }, f.deps);
+  assert.deepEqual(f.calls, ['confirm', 'pick', 'connect:paste', 'refresh']);
+});
+
+test('disconnect refuses a settings.json it cannot rewrite before the confirm and before stopping the agent', async () => {
+  const f = fake({ loop: true, checkDisconnect: () => '.autodev/settings.json has comments, which AutoDev does not rewrite. Remove these keys by hand: wsUrl.' });
+  await handleConnectionMessage({ command: 'disconnectOffice' }, f.deps);
+  assert.deepEqual(f.calls, ['refresh'], 'it asked, stopped the agent or disconnected anyway');
+  assert.equal(f.notes[0][0], 'error');
+  assert.match(f.notes[0][1], /has comments/);
 });

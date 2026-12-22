@@ -345,6 +345,8 @@ export const connectionCardsCss = `
 #mcpSynthmem_status{font-size:11px;margin-top:6px;min-height:14px;color:var(--vscode-descriptionForeground)}
 .sm-hidden{display:none}
 .cfg-saved-hint{margin:-4px 0 8px;font-size:11px;line-height:1.45;color:var(--vscode-descriptionForeground)}
+.cfg-field-error{margin:-4px 0 8px;font-size:11px;line-height:1.45;color:var(--oc-danger,var(--vscode-errorForeground))}
+#panelSettings{--oc-danger:color-mix(in srgb,var(--vscode-errorForeground,#c72e2e) 72%,var(--vscode-foreground))}
 #mcpSynthmem_badge:empty{display:none}
 @keyframes oc-spin{to{transform:rotate(360deg)}}
 @keyframes oc-pulse{0%,100%{opacity:1}50%{opacity:.35}}
@@ -428,5 +430,55 @@ document.addEventListener('click', function(e){
   }
   vscode.postMessage({command: action, mode: el.getAttribute('data-mode') || undefined, target: el.getAttribute('data-target') || undefined});
 });
+
+// Masked secrets (secretMasking.ts). A field that shows the mask selects all
+// on focus, so typing or pasting replaces it; text added next to the mask
+// drops the mask. The extension still refuses any mixed value it is sent.
+var _MASK = '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';
+function _maskedInput(el){
+  return !!el && el.tagName === 'INPUT' && typeof el.value === 'string' && el.value.indexOf(_MASK) !== -1;
+}
+document.addEventListener('focusin', function(e){
+  var el = e.target;
+  if(_maskedInput(el)){ setTimeout(function(){ try { el.select(); } catch(_e){} }, 0); }
+});
+document.addEventListener('mouseup', function(e){
+  var el = e.target;
+  if(_maskedInput(el) && el.value === _MASK && el.selectionStart === el.selectionEnd){ try { el.select(); } catch(_e){} }
+});
+document.addEventListener('input', function(e){
+  var el = e.target;
+  if(!el || typeof el.value !== 'string' || el.value.indexOf(_MASK) === -1) return;
+  if(el.tagName === 'INPUT'){
+    if(el.value !== _MASK){ el.value = el.value.split(_MASK).join(''); }
+    return;
+  }
+  if(el.tagName === 'TEXTAREA'){
+    // KEY=VALUE lines: only a value that is the mask plus more text changes.
+    var changed = false;
+    var lines = el.value.split('\\n').map(function(line){
+      var eq = line.indexOf('=');
+      if(eq < 0) return line;
+      var v = line.slice(eq + 1);
+      if(v !== _MASK && v.indexOf(_MASK) !== -1){ changed = true; return line.slice(0, eq + 1) + v.split(_MASK).join(''); }
+      return line;
+    });
+    if(changed){ el.value = lines.join('\\n'); }
+  }
+}, true);
+
+// A settings field the extension refused (nothing was saved): show why, at the field.
+window.renderSettingsFieldError = function(msg){
+  if(typeof showTab === 'function'){ showTab('settings'); }
+  var box = document.getElementById('cfg_' + msg.field + '_error');
+  if(box){ box.textContent = msg.error || 'Not saved.'; box.classList.remove('sm-hidden'); }
+  var input = document.getElementById('cfg_' + msg.field);
+  if(input){ input.focus(); try { input.select(); } catch(_e){} }
+};
+document.addEventListener('input', function(e){
+  var el = e.target;
+  if(el && el.id){ var box = document.getElementById(el.id + '_error'); if(box){ box.classList.add('sm-hidden'); box.textContent = ''; } }
+});
+
 vscode.postMessage({command: 'connectionsReady'});
 `;

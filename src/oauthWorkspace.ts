@@ -10,6 +10,7 @@ import { loadSettingsForRoot, settingsReadPath, settingsWritePath } from 'autode
 import { readJsonConfig } from 'autodev-cli/core/jsoncFile';
 import { applyAllSkills, applyMcpSkills } from 'autodev-cli/protocolSections';
 import { clearOfficeMcpOptOut } from './settingsIntent';
+import { BINDING_SETTING_KEYS } from './secretMasking';
 import {
   CREDENTIAL_IGNORE_ENTRIES,
   chmodCredentialFiles,
@@ -265,11 +266,7 @@ export async function disconnectSyntheticMem(
  * writes, the documented aliases the CLI loader folds into them
  * (`officeWsUrl` / `apiKey` / `slug`), and the office's agent id.
  */
-export const OFFICE_BINDING_KEYS: readonly string[] = [
-  'wsUrl', 'serverBaseUrl', 'serverApiKey', 'webhookSlug',
-  'officeWsUrl', 'apiKey', 'slug',
-  'agentId',
-];
+export const OFFICE_BINDING_KEYS: readonly string[] = BINDING_SETTING_KEYS;
 
 function relSettings(root: string, file: string): string {
   return path.relative(root, file).split(path.sep).join('/') || file;

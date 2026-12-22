@@ -35,8 +35,22 @@ import {
 import { CONNECTION_COMMANDS, handleConnectionMessage, switchOfficeChoices, type ConnectionDeps } from './connectionMessages';
 import { connectionCardsCss, connectionCardsScript, officeCardHtml, renderMemoryBadge, renderMemoryPanel, renderOfficeCard } from './sidebarConnectionCards';
 import { clearSignIn, latestSignIn, onSignIn, type SignInEvent } from './signInEvents';
-import { MASKED_SECRET, maskMcpForWebview, maskSettingsForWebview, restoreMaskedMcp, restoreMaskedSettings, settingsSecretFlags } from './secretMasking';
-import { memorySecretKey, parseStoredMemoryToken } from './oauthClient';
+import {
+  MASKED_SECRET,
+  MaskedInputError,
+  maskMcpForWebview,
+  maskSettingsForWebview,
+  planSettingsSave,
+  resolveSecretInput,
+  isBareToken,
+  restoreMaskedEnv,
+  restoreMaskedMcp,
+  settingsSecretFlags,
+} from './secretMasking';
+import { memorySecretKey, OFFICE_WEB_HINT_STATE_KEY, parseStoredMemoryToken, redactOAuthText } from './oauthClient';
+import { clearCurrentOfficeSecret, planOfficeUnbind } from './oauthWorkspace';
+import { clearOfficeMcpOptOut } from './settingsIntent';
+import { applyWsUrl } from 'autodev-cli/connect';
 import { keepExplicitMarker, noteResumeSessionChoice } from './settingsIntent';
 import { applyMcpSkills, applyAllSkills } from 'autodev-cli/protocolSections';
 import { Task, parseTodo, pruneTodoToArchive } from 'autodev-cli/todo';
@@ -103,6 +117,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   private _office?: OfficeConnection;
   private _memory?: MemoryConnection;
   private _ws?: WsSignal;                  // this window's loop WebSocket, from its log lines
+  private _loopBinding?: { host: string; slug: string }; // what this window's loop read at Start
   private _lastConnections = '';           // last `connections` payload posted (skip unchanged)
   private _officeBinding = '';             // host|agent|key hint last rendered (detects a binding change)
   private _memoryBinding = '';
@@ -170,16 +185,38 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // provider (set during a rate-limit) would be written to disk as the
           // real provider and survive relaunch. Always keep the persisted value.
           // The `_explicit` marker always comes from disk, never the webview copy.
-          // The webview holds masked secrets (secretMasking.ts): the mask means "keep the saved value".
-          const incoming = restoreMaskedSettings(prev, (msg.settings ?? {}) as AutodevSettings);
+          // The webview holds masked secrets (secretMasking.ts). The office
+          // binding never comes from the post: it stays as on disk, and the
+          // invite-link field only decides keep / bind a new link / disconnect.
+          const incoming = (msg.settings ?? {}) as AutodevSettings;
+          let plan: ReturnType<typeof planSettingsSave<AutodevSettings>>;
+          try {
+            plan = planSettingsSave(prev, incoming, { fromForm: msg.fromForm === true });
+          } catch (err) {
+            if (err instanceof MaskedInputError) {
+              // Nothing is saved; the message shows under the field.
+              this._view?.webview.postMessage({ command: 'settingsFieldError', field: err.field, error: err.message });
+              break;
+            }
+            throw err;
+          }
+          let binding = plan.binding;
           // A folder the AutoDev app manages keeps the app's office binding.
-          if (this._office?.managed && this._office.connected && 'wsUrl' in incoming && incoming.wsUrl !== prev.wsUrl) {
-            incoming.wsUrl = prev.wsUrl;
+          if (binding.kind !== 'keep' && this._office?.managed && this._office.connected) {
+            binding = { kind: 'keep' };
             vscode.window.showWarningMessage('AutoDev: The AutoDev app runs this folder\'s office connection. The invite link was not changed.');
           }
-          const next: AutodevSettings = keepExplicitMarker(prev, { ...prev, ...incoming, provider: prev.provider });
+          const next: AutodevSettings = keepExplicitMarker(prev, { ...plan.next, provider: prev.provider });
           saveSettings(next);
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+          if (root && binding.kind === 'bind') {
+            try {
+              await this._bindInviteLink(root, binding.wsUrl);
+            } catch (err) {
+              const error = redactOAuthText(err instanceof Error ? err.message : String(err));
+              this._view?.webview.postMessage({ command: 'settingsFieldError', field: 'wsUrl', error: `Could not use that invite link: ${error}` });
+            }
+          }
           // A changed "resume session" toggle is the user's choice: mark it
           // explicit so the loop's one-time resumeSession migration never flips it.
           if (root && incoming && 'resumeSession' in incoming) {
@@ -195,7 +232,12 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // _push already suppresses the banner (pushes cozempicInstalled:true).
           this._refreshCozempic();
           this._push();
+          void this.refreshConnections(true);
           vscode.window.showInformationMessage('AutoDev: Settings saved.');
+          // A cleared invite link means Disconnect (it asks first, then unbinds).
+          if (binding.kind === 'disconnect') {
+            void handleConnectionMessage({ command: 'disconnectOffice' }, this._connectionDeps());
+          }
           break;
         }
         case 'openSettings': void vscode.commands.executeCommand('autodev.openSettings'); break;
@@ -287,11 +329,21 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // in <root>/.mcp.json. We no longer touch .autodev/settings.json's
           // mcpServers field (it's been retired — .mcp.json is the source).
           const rootForMcp = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          // Bearer headers arrive masked: put the saved values back (secretMasking.ts).
-          const entries = restoreMaskedMcp(rootForMcp ? loadProjectUserMcp(rootForMcp) : {}, (msg.entries ?? {}) as Record<string, {
+          // Bearer headers and secret env values arrive masked: put the saved
+          // values back; a value pasted next to a mask is kept or refused (secretMasking.ts).
+          let entries: Record<string, {
             command?: string; args?: string[]; env?: Record<string, string>; enabled?: boolean;
             type?: string; url?: string; headers?: Record<string, string>;
-          }>);
+          }>;
+          try {
+            entries = restoreMaskedMcp(rootForMcp ? loadProjectUserMcp(rootForMcp) : {}, (msg.entries ?? {}) as typeof entries);
+          } catch (err) {
+            if (err instanceof MaskedInputError) {
+              this._view?.webview.postMessage({ command: 'mcpFieldError', field: err.field, error: err.message });
+              break;
+            }
+            throw err;
+          }
           // Only ENABLED entries land in .mcp.json (Claude/grok read it directly and
           // ignore enabled:false). saveProjectUserMcp routes disabled ones to the
           // owner-only .autodev/mcp-disabled.json so their credentials survive.
@@ -546,8 +598,17 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         case 'testMcpEmail': {
           // Live test: spawn the actual mcp-email-server with the form env,
           // run init + tools/list + an IMAP-reading tool, post result back.
-          const env = (msg.env ?? {}) as Record<string, string>;
           const view = this._view;
+          // The password arrives masked: test with the saved one (or a new one pasted over the mask).
+          const testRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+          const savedEmail = testRoot ? loadProjectUserMcp(testRoot)['zerolib-email'] : undefined;
+          let env: Record<string, string>;
+          try {
+            env = restoreMaskedEnv(savedEmail?.env, (msg.env ?? {}) as Record<string, unknown>, 'zerolib-email');
+          } catch (err) {
+            view?.webview.postMessage({ command: 'mcpEmailTestResult', result: { ok: false, message: err instanceof Error ? err.message : String(err), steps: [] } });
+            break;
+          }
           (async () => {
             const r = await testEmailViaMcp(env as Parameters<typeof testEmailViaMcp>[0]);
             view?.webview.postMessage({ command: 'mcpEmailTestResult', result: r });
@@ -633,6 +694,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     // counts while the binding is still that agent (connectionState wsDescribes).
     if (previous === 'idle' && state !== 'idle') { this._ws = undefined; }
     if (state === 'idle' && this._ws?.state !== 'removed') { this._ws = undefined; }
+    if (state === 'idle') { this._loopBinding = undefined; }
     // Re-read TODO.md from disk so the sidebar always reflects the latest file
     // state (e.g. a task the loop just marked done). _refreshTasks() calls _push().
     this._refreshTasks();
@@ -643,6 +705,16 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
    * Every task-loop log line passes through here (extension.ts). The loop does
    * not expose its socket, so its WebSocket lines are the live office status.
    */
+  /**
+   * The binding this window's loop read at Start (extension.ts, right after
+   * the token inject). "Restart to switch" can then show before the loop logs
+   * a WebSocket line, and for an HTTP-polling binding that never logs one.
+   */
+  noteLoopBinding(serverBaseUrl: string, webhookSlug: string): void {
+    this._loopBinding = serverBaseUrl && webhookSlug ? { host: serverBaseUrl, slug: webhookSlug } : undefined;
+    void this.refreshConnections();
+  }
+
   noteLoopLog(line: string): void {
     const event = classifyLoopLog(line);
     if (!event) { return; }
@@ -680,6 +752,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       office = resolveOfficeConnection(await collectOfficeSources(this._context, root, {
         loopState: this._loopState,
         ...(this._ws ? { ws: this._ws } : {}),
+        ...(this._loopBinding ? { loopBinding: this._loopBinding } : {}),
       }));
       memory = resolveMemoryConnection(await collectMemorySources(this._context, root));
     }
@@ -798,6 +871,10 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         return this._memory ?? noMemory;
       },
       memoryKept: async () => { this._push(); },
+      checkDisconnect: (root) => {
+        try { planOfficeUnbind(root); return undefined; }
+        catch (err) { return err instanceof Error ? err.message : String(err); }
+      },
       disconnectOffice: async (root) => {
         const result = await disconnectOffice(this._context, root);
         this._ws = undefined;
@@ -829,11 +906,16 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
    * kept, so a later Disconnect can still revoke that key. A different key
    * replaces the OAuth record. The key is never logged.
    */
-  private async _enableSyntheticmem(key: string): Promise<{ ok: boolean; error?: string }> {
+  private async _enableSyntheticmem(key: string): Promise<{ ok: boolean; error?: string; field?: string }> {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const entry = remoteCatalogEntry('syntheticmem');
     if (!root || !entry) { return { ok: false, error: 'Open a folder first.' }; }
     if (!key) { return { ok: false, error: 'A key is required.' }; }
+    if (key !== MASKED_SECRET && key.includes('•')) {
+      // Typed or pasted next to the mask: keep the new key if that part is one, never the mix.
+      try { key = resolveSecretInput(key, undefined, isBareToken, 'mcpSynthmem_key', 'The agent key') ?? ''; }
+      catch (err) { return { ok: false, error: err instanceof Error ? err.message : String(err) }; }
+    }
     try {
       const user = loadProjectUserMcp(root);
       if (key === MASKED_SECRET) {
@@ -861,6 +943,19 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     } catch (err) {
       return { ok: false, error: String(err instanceof Error ? err.message : err) };
     }
+  }
+
+  /**
+   * Bind a new invite link typed in Settings, with the same CLI connect code
+   * a pasted link uses. It is not an OAuth token: drop this workspace's OAuth
+   * record (not revoked) so the next Start does not write that key back.
+   */
+  private async _bindInviteLink(root: string, wsUrl: string): Promise<void> {
+    applyWsUrl(root, wsUrl, { reenableOfficeMcp: true });
+    if (clearOfficeMcpOptOut(root)) { ConfigManager.syncProjectMcpServers(root); }
+    await clearCurrentOfficeSecret(this._context, root);
+    await this._context.workspaceState.update(OFFICE_WEB_HINT_STATE_KEY, undefined);
+    protectCredentialCopies(root);
   }
 
   /** extension.ts passes its output-channel logger. */
@@ -1799,6 +1894,10 @@ window.addEventListener('message',function(e){
     window.renderSyntheticmemResult(msg);
   } else if(msg.command==='connections'){
     renderConnections(msg);
+  } else if(msg.command==='settingsFieldError'){
+    window.renderSettingsFieldError(msg);
+  } else if(msg.command==='mcpFieldError'){
+    if(typeof setMcpStatus==='function'){ setMcpStatus('error', msg.error || 'Not saved.'); }
   } else if(msg.command==='opencodeModels'){
     var dl=document.getElementById('ocModelDatalist');
     if(dl){

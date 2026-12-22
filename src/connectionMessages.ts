@@ -33,6 +33,8 @@ export interface ConnectionDeps {
   /** The user kept SyntheticMem: re-send the Tools tab state so the header checkbox shows on again. */
   memoryKept(): PromiseLike<unknown>;
   disconnectOffice(root: string): PromiseLike<{ settingsChanged: boolean; warning?: string }>;
+  /** Why Disconnect cannot rewrite settings.json (JSONC, broken), checked before anything changes. */
+  checkDisconnect(root: string): string | undefined;
   disconnectMemory(root: string): PromiseLike<{ revoked: boolean; warning?: string }>;
   /** Re-sync MCP config and tell the Tools tab the entry was removed. */
   afterMemoryRemoved(): PromiseLike<unknown>;
@@ -134,7 +136,8 @@ async function switchOfficeFlow(deps: ConnectionDeps): Promise<void> {
   await startConnect(mode, deps);
   if (!running) { return; }
   const after = await deps.office();
-  if (after.connected && !sameBinding(before, after)) { await deps.restartLoop(); }
+  // The browser flow can take minutes: restart only a loop that is still running.
+  if (after.connected && !sameBinding(before, after) && deps.loopActive()) { await deps.restartLoop(); }
 }
 
 async function restartFlow(deps: ConnectionDeps): Promise<void> {
@@ -155,6 +158,12 @@ async function disconnectOfficeFlow(deps: ConnectionDeps): Promise<void> {
   if (!office.connected) { return; }
   if (!office.canDisconnect) {
     deps.notify('info', 'AutoDev: This folder is managed by the AutoDev app. Disconnect it there.');
+    return;
+  }
+  // Refuse before the confirm and before stopping the agent, not after.
+  const problem = deps.checkDisconnect(root);
+  if (problem) {
+    deps.notify('error', `AutoDev: Could not disconnect: ${redactOAuthText(problem)}`);
     return;
   }
   const name = officeLabel(office);
