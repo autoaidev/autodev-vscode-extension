@@ -35,6 +35,7 @@ export function activate(context: vscode.ExtensionContext): void {
   _out = vscode.window.createOutputChannel('AutoDev');
 
   const sidebar = new TodoViewProvider(context.extensionUri, context);
+  sidebar.setLogger(log);
   const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
   // An attached folder is the USER'S OWN project (an office character attached

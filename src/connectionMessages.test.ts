@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import type { OfficeConnection } from './connectionState.ts';
+import type { MemoryConnection, OfficeConnection } from './connectionState.ts';
 import { handleConnectionMessage, switchOfficeChoices, type ConnectionDeps } from './connectionMessages.ts';
 import { emitSignIn, latestSignIn, resetSignInEventsForTests, type SignInMode } from './signInEvents.ts';
 
@@ -19,12 +19,20 @@ const CONNECTED: OfficeConnection = {
   status: 'offline',
   statusLabel: 'Offline',
   canDisconnect: true,
+  onlineElsewhere: false,
+  canRestart: false,
 };
 
 const NOT_CONNECTED: OfficeConnection = {
   connected: false, setup: 'folder', managed: false, selfHosted: false,
   status: 'offline', statusLabel: 'Not connected', canDisconnect: false,
+  onlineElsewhere: false, canRestart: false,
 };
+
+const MANAGED: OfficeConnection = { ...CONNECTED, managed: true, canDisconnect: false, setup: 'attached' };
+
+const MEM_OAUTH: MemoryConnection = { connected: true, off: false, source: 'sign-in', agentName: 'Ada', statusLabel: 'Connected' };
+const MEM_KEY: MemoryConnection = { connected: true, off: false, source: 'key', statusLabel: 'Connected' };
 
 interface Fake {
   deps: ConnectionDeps;
@@ -33,17 +41,21 @@ interface Fake {
   confirms: Array<{ message: string; detail: string }>;
 }
 
-function fake(over: Partial<ConnectionDeps> & { officeState?: OfficeConnection; confirmAnswer?: boolean; loop?: boolean } = {}): Fake {
+function fake(over: Partial<ConnectionDeps> & { officeState?: OfficeConnection; officeAfter?: OfficeConnection; memoryState?: MemoryConnection; confirmAnswer?: boolean; loop?: boolean } = {}): Fake {
   const calls: string[] = [];
   const notes: Array<[string, string]> = [];
   const confirms: Array<{ message: string; detail: string }> = [];
   let loop = over.loop ?? false;
+  let connectedOnce = false;
   const deps: ConnectionDeps = {
     workspaceRoot: () => '/work/project',
-    runConnect: (mode) => { calls.push(`connect:${mode}`); return Promise.resolve(); },
+    runConnect: (mode) => { calls.push(`connect:${mode}`); connectedOnce = true; return Promise.resolve(); },
     pickOfficeMode: () => { calls.push('pick'); return Promise.resolve('paste' as SignInMode); },
     cancelSignIn: () => { calls.push('cancel'); return false; },
-    office: () => Promise.resolve(over.officeState ?? CONNECTED),
+    office: () => Promise.resolve(connectedOnce && over.officeAfter ? over.officeAfter : (over.officeState ?? CONNECTED)),
+    memory: () => Promise.resolve(over.memoryState ?? MEM_OAUTH),
+    memoryKept: () => { calls.push('memoryKept'); return Promise.resolve(); },
+    restartLoop: () => { calls.push('restartLoop'); return Promise.resolve(); },
     openExternal: (url) => { calls.push(`open:${url}`); return Promise.resolve(true); },
     confirm: (message, detail) => { confirms.push({ message, detail }); calls.push('confirm'); return Promise.resolve(over.confirmAnswer ?? true); },
     loopActive: () => loop,
@@ -69,6 +81,7 @@ test('a message that is not a card message is left to the sidebar switch', async
 });
 
 test('sign-in buttons run Connect with their mode, then re-render', async () => {
+  // (office state CONNECTED is a plain folder: not managed)
   for (const [command, mode] of [
     ['signInOffice', 'office'],
     ['signInOfficeCustom', 'office-custom'],
@@ -96,6 +109,62 @@ test('a Connect that throws shows as a failed sign-in at the card', async () => 
   const event = latestSignIn('office');
   assert.equal(event?.phase, 'failed');
   assert.equal(event?.message?.includes('agt_abcdef0123456789'), false, 'the error text kept a token');
+});
+
+test('a folder the AutoDev app manages refuses office sign-in, paste, retry and switch (Settings button too)', async () => {
+  for (const msg of [
+    { command: 'signInOffice' }, { command: 'signInOfficeCustom' }, { command: 'pasteOfficeInvite' },
+    { command: 'retrySignIn', mode: 'office' }, { command: 'switchOffice' },
+  ]) {
+    const f = fake({ officeState: MANAGED });
+    await handleConnectionMessage(msg, f.deps);
+    assert.deepEqual(f.calls, ['refresh'], JSON.stringify(msg));
+    assert.equal(f.notes[0][0], 'info');
+    assert.match(f.notes[0][1], /AutoDev app/);
+  }
+  // SyntheticMem is not the app's: still allowed.
+  const mem = fake({ officeState: MANAGED });
+  await handleConnectionMessage({ command: 'signInMemory' }, mem.deps);
+  assert.deepEqual(mem.calls, ['connect:memory', 'refresh']);
+  // A managed folder with no binding yet may sign in.
+  const unbound = fake({ officeState: { ...NOT_CONNECTED, managed: true, setup: 'attached' } });
+  await handleConnectionMessage({ command: 'signInOffice' }, unbound.deps);
+  assert.deepEqual(unbound.calls, ['connect:office', 'refresh']);
+});
+
+test('switch office while the loop runs: confirm, switch, then restart in the new office', async () => {
+  const carol: OfficeConnection = { ...CONNECTED, agentSlug: 'carol', tokenHint: 'agt_…beef' };
+  const f = fake({ loop: true, officeAfter: carol });
+  await handleConnectionMessage({ command: 'switchOffice' }, f.deps);
+  assert.deepEqual(f.calls, ['confirm', 'pick', 'connect:paste', 'restartLoop', 'refresh']);
+  assert.match(f.confirms[0].detail, /stops the agent running in this window/);
+
+  const declined = fake({ loop: true, confirmAnswer: false, officeAfter: carol });
+  await handleConnectionMessage({ command: 'switchOffice' }, declined.deps);
+  assert.deepEqual(declined.calls, ['confirm', 'refresh']);
+
+  // Browser cancelled: the binding did not change, so no restart.
+  const unchanged = fake({ loop: true });
+  await handleConnectionMessage({ command: 'switchOffice' }, unchanged.deps);
+  assert.deepEqual(unchanged.calls, ['confirm', 'pick', 'connect:paste', 'refresh']);
+
+  // Not running: no confirm, no restart.
+  const idle = fake({ officeAfter: carol });
+  await handleConnectionMessage({ command: 'switchOffice' }, idle.deps);
+  assert.deepEqual(idle.calls, ['pick', 'connect:paste', 'refresh']);
+});
+
+test('Restart agent (card shows "Restart to switch") confirms, then restarts', async () => {
+  const stale: OfficeConnection = { ...CONNECTED, status: 'stale', statusLabel: 'Restart to switch', canRestart: true };
+  const f = fake({ officeState: stale, loop: true });
+  await handleConnectionMessage({ command: 'restartAgent' }, f.deps);
+  assert.deepEqual(f.calls, ['confirm', 'restartLoop', 'refresh']);
+  const no = fake({ officeState: stale, loop: true, confirmAnswer: false });
+  await handleConnectionMessage({ command: 'restartAgent' }, no.deps);
+  assert.deepEqual(no.calls, ['confirm', 'refresh']);
+  const nothing = fake({ loop: true });
+  await handleConnectionMessage({ command: 'restartAgent' }, nothing.deps);
+  assert.deepEqual(nothing.calls, ['refresh']);
 });
 
 test('switch office asks how, and does nothing when the picker is closed', async () => {
@@ -153,15 +222,23 @@ test('disconnect stops a running loop before it clears the binding', async () =>
   await handleConnectionMessage({ command: 'disconnectOffice' }, f.deps);
   assert.deepEqual(f.calls, ['confirm', 'stopLoop', 'disconnectOffice', 'refresh']);
   assert.deepEqual(f.notes, [['info', 'AutoDev: Disconnected from Acme HQ.']]);
+  assert.match(f.confirms[0].detail, /stops the agent running in this window, and the task it is working on/);
+  const idle = fake();
+  await handleConnectionMessage({ command: 'disconnectOffice' }, idle.deps);
+  assert.equal(/task it is working on/.test(idle.confirms[0].detail), false);
 });
 
-test('disconnect warns when another process is online with this agent', async () => {
-  const f = fake({ officeState: { ...CONNECTED, status: 'online' } });
+test('disconnect warns when another process is online with this agent (same staleness rule as the card)', async () => {
+  const f = fake({ officeState: { ...CONNECTED, status: 'online', onlineElsewhere: true } });
   await handleConnectionMessage({ command: 'disconnectOffice' }, f.deps);
   assert.match(f.confirms[0].detail, /Stop it there too/);
+  // Online in this window is not "elsewhere"; a stale lock resolves to onlineElsewhere: false.
   const own = fake({ officeState: { ...CONNECTED, status: 'online' }, loop: true });
   await handleConnectionMessage({ command: 'disconnectOffice' }, own.deps);
   assert.equal(/Stop it there too/.test(own.confirms[0].detail), false);
+  const stale = fake({ officeState: { ...CONNECTED, status: 'offline', onlineElsewhere: false } });
+  await handleConnectionMessage({ command: 'disconnectOffice' }, stale.deps);
+  assert.equal(/Stop it there too/.test(stale.confirms[0].detail), false);
 });
 
 test('disconnect refuses a folder managed by the AutoDev app, and skips a folder with no office', async () => {
@@ -183,13 +260,21 @@ test('a failed disconnect reports a redacted error and still re-renders', async 
   assert.equal(f.calls.at(-1), 'refresh');
 });
 
-test('memory disconnect (card button or header checkbox) removes, re-syncs and says so', async () => {
+test('memory disconnect (card button or header checkbox) confirms, removes, re-syncs and says so', async () => {
   for (const command of ['disconnectMemory', 'disableSyntheticmem']) {
     const f = fake();
     await handleConnectionMessage({ command }, f.deps);
-    assert.deepEqual(f.calls, ['disconnectMemory', 'afterMemoryRemoved', 'refresh']);
+    assert.deepEqual(f.calls, ['confirm', 'disconnectMemory', 'afterMemoryRemoved', 'refresh']);
+    assert.match(f.confirms[0].detail, /revokes the key/);
     assert.deepEqual(f.notes, [['info', 'AutoDev: SyntheticMem memory server removed.']]);
   }
+  const pasted = fake({ memoryState: MEM_KEY });
+  await handleConnectionMessage({ command: 'disconnectMemory' }, pasted.deps);
+  assert.match(pasted.confirms[0].detail, /stays valid/);
+  // No: nothing removed, and the Tools tab is re-sent so the header box shows on again.
+  const kept = fake({ confirmAnswer: false });
+  await handleConnectionMessage({ command: 'disableSyntheticmem' }, kept.deps);
+  assert.deepEqual(kept.calls, ['confirm', 'memoryKept', 'refresh']);
   const warned = fake({ disconnectMemory: () => Promise.resolve({ revoked: false, warning: 'offline' }) });
   await handleConnectionMessage({ command: 'disconnectMemory' }, warned.deps);
   assert.equal(warned.notes[0][0], 'warn');

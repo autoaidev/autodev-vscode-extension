@@ -9,9 +9,14 @@ All notable changes to AutoAIDev are documented here.
 - **"Already connected" detection from every source:** `.autodev/settings.json` (written by `autodev connect`, a pasted invite or the CLI), the OAuth secret in SecretStorage, attached folders and office character folders run by the AutoDev app, and the live connection (this window's loop, or another AutoDev process's presence lock). When sources disagree the card shows the key the loop really uses. Folders the AutoDev app manages show their office but leave Switch and Disconnect to the app.
 - **SyntheticMem shows when it is connected.** With a sign-in or a key it says "Connected as <agent>" with a masked key hint and Disconnect, instead of asking you to sign in again. A free demo key says when it expires. The header shows Connected, Demo key or Off.
 - **Feedback at the button.** Sign-in shows a spinner and a Cancel link while the browser is open, then a clear message and **Try again** after a cancel or a timeout.
+- **The card tells you when the running agent is behind.** After switching office while the agent runs, the card says **Restart to switch** and offers **Restart agent**. Switch office asks first, then restarts the agent in the new office. A key the office refuses (401/403) shows **Key rejected** with **Sign in again**.
 
 ### Changed
-- The Office invite link field in Settings is masked.
+- The office invite link, the office key and the SyntheticMem key no longer reach the sidebar webview: it gets a masked value, and saving the mask keeps the saved value. The free demo key is turned on by the extension itself.
+- Folders the AutoDev app manages keep their office binding: the Connect command, the Settings tab's sign-in button and the invite-link field leave them alone.
+- Disconnect checks `settings.json` first and replaces it in one step. A file with comments or one that does not parse is left as it is, with the keys to remove by hand, and the sign-in is kept.
+- Disconnect for SyntheticMem asks first and says whether it revokes the key. **Turn on** keeps the sign-in record, so a later Disconnect can still revoke it.
+- The loop row says **Not running** and **Running — waiting for tasks…**, in the card's words.
 
 ## [1.0.395] — 2026-12-22
 

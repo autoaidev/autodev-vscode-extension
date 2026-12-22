@@ -21,6 +21,7 @@ import { loadSettings, saveSettings, AutodevSettings, getBuiltinProfiles } from 
 import { cancelOAuthSignIn, clearMemoryOAuthSecret, disconnectOffice, disconnectSyntheticMem, injectMemoryTokenFromSecret, protectCredentialCopies } from './oauthConnect';
 import {
   classifyLoopLog,
+  mergeWsSignal,
   collectMemorySources,
   collectOfficeSources,
   demoMarkerFor,
@@ -34,6 +35,8 @@ import {
 import { CONNECTION_COMMANDS, handleConnectionMessage, switchOfficeChoices, type ConnectionDeps } from './connectionMessages';
 import { connectionCardsCss, connectionCardsScript, officeCardHtml, renderMemoryBadge, renderMemoryPanel, renderOfficeCard } from './sidebarConnectionCards';
 import { clearSignIn, latestSignIn, onSignIn, type SignInEvent } from './signInEvents';
+import { MASKED_SECRET, maskMcpForWebview, maskSettingsForWebview, restoreMaskedMcp, restoreMaskedSettings, settingsSecretFlags } from './secretMasking';
+import { memorySecretKey, parseStoredMemoryToken } from './oauthClient';
 import { keepExplicitMarker, noteResumeSessionChoice } from './settingsIntent';
 import { applyMcpSkills, applyAllSkills } from 'autodev-cli/protocolSections';
 import { Task, parseTodo, pruneTodoToArchive } from 'autodev-cli/todo';
@@ -99,8 +102,12 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   // Connection cards (Pixel Office above the loop bar, SyntheticMem in Tools).
   private _office?: OfficeConnection;
   private _memory?: MemoryConnection;
-  private _wsSignal?: WsSignal;            // this window's loop WebSocket, from its log lines
+  private _ws?: WsSignal;                  // this window's loop WebSocket, from its log lines
   private _lastConnections = '';           // last `connections` payload posted (skip unchanged)
+  private _officeBinding = '';             // host|agent|key hint last rendered (detects a binding change)
+  private _memoryBinding = '';
+  private _presenceTimer?: ReturnType<typeof setTimeout>;
+  private _logLine: (msg: string) => void = () => { /* set by extension.ts */ };
   private _connChain: Promise<void> = Promise.resolve();
   private _connQueued = false;
   private _connForce = false;
@@ -121,7 +128,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       onSignIn((event) => this._onSignInEvent(event)),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         // A different first folder is a different office binding.
-        this._wsSignal = undefined;
+        this._ws = undefined;
         if (this._view) { this._startWatcher(); }
         this._refreshTasks();
         void this.refreshConnections(true);
@@ -163,7 +170,13 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // provider (set during a rate-limit) would be written to disk as the
           // real provider and survive relaunch. Always keep the persisted value.
           // The `_explicit` marker always comes from disk, never the webview copy.
-          const incoming = msg.settings as AutodevSettings;
+          // The webview holds masked secrets (secretMasking.ts): the mask means "keep the saved value".
+          const incoming = restoreMaskedSettings(prev, (msg.settings ?? {}) as AutodevSettings);
+          // A folder the AutoDev app manages keeps the app's office binding.
+          if (this._office?.managed && this._office.connected && 'wsUrl' in incoming && incoming.wsUrl !== prev.wsUrl) {
+            incoming.wsUrl = prev.wsUrl;
+            vscode.window.showWarningMessage('AutoDev: The AutoDev app runs this folder\'s office connection. The invite link was not changed.');
+          }
           const next: AutodevSettings = keepExplicitMarker(prev, { ...prev, ...incoming, provider: prev.provider });
           saveSettings(next);
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -273,10 +286,12 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           // Global Save All & Sync — full replace of user MCP entries directly
           // in <root>/.mcp.json. We no longer touch .autodev/settings.json's
           // mcpServers field (it's been retired — .mcp.json is the source).
-          const entries = (msg.entries ?? {}) as Record<string, {
+          const rootForMcp = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+          // Bearer headers arrive masked: put the saved values back (secretMasking.ts).
+          const entries = restoreMaskedMcp(rootForMcp ? loadProjectUserMcp(rootForMcp) : {}, (msg.entries ?? {}) as Record<string, {
             command?: string; args?: string[]; env?: Record<string, string>; enabled?: boolean;
             type?: string; url?: string; headers?: Record<string, string>;
-          }>;
+          }>);
           // Only ENABLED entries land in .mcp.json (Claude/grok read it directly and
           // ignore enabled:false). saveProjectUserMcp routes disabled ones to the
           // owner-only .autodev/mcp-disabled.json so their credentials survive.
@@ -396,45 +411,15 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'enableSyntheticmem': {
-          // Remote "permanent memory" server. Build the spec from the CLI catalog
-          // (remoteServerSpec injects the bearer key) + write + propagate EXACTLY
-          // as enableCreativeApp does — no hand-written URL, no parallel writer.
-          // The key is NEVER logged.
-          const key = String(msg.key ?? '').trim();
-          const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (!root) {break;}
-          const entry = remoteCatalogEntry('syntheticmem');
-          if (!entry) {break;}
-          if (!key) {
-            this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: false, error: 'A key is required.' });
-            break;
-          }
-          try {
-            // A pasted key replaces any OAuth-minted secret so a later sync
-            // does not write the old bearer back. Remove revokes only when
-            // this workspace's own OAuth token is still the MCP bearer.
-            await clearMemoryOAuthSecret(this._context, root);
-            const server = remoteServerSpec(entry, key);
-            server._meta = { ...(server._meta || {}), catalogId: entry.id };
-            const user = loadProjectUserMcp(root);
-            user[entry.id] = server;
-            saveProjectUserMcp(root, user);
-            try { applyAllSkills(root); applyMcpSkills(root, loadSettings()); } catch { /* ignore */ }
-            this._syncAndPushMcp();
-            this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: true });
-            vscode.window.showInformationMessage('AutoDev: SyntheticMem memory server enabled — synced to every provider.');
-          } catch (err) {
-            this._view?.webview.postMessage({
-              command: 'syntheticmemResult', ok: false,
-              error: String(err instanceof Error ? err.message : err),
-            });
-          }
+          const result = await this._enableSyntheticmem(String(msg.key ?? '').trim());
+          this._view?.webview.postMessage({ command: 'syntheticmemResult', ...result });
+          if (result.ok) { vscode.window.showInformationMessage('AutoDev: SyntheticMem memory server enabled — synced to every provider.'); }
           break;
         }
         case 'fetchSyntheticmemDemoKey': {
           // Free, anonymous 24h demo key — fetched via the CLI helper (single source
-          // of truth for the endpoint). The key is posted to the webview to fill the
-          // field, then immediately used to enable; it is NOT written to any log.
+          // of truth for the endpoint) and turned on here. The key stays in the
+          // extension: the webview only hears that it worked. Never logged.
           const entry = remoteCatalogEntry('syntheticmem');
           if (!entry) {break;}
           try {
@@ -442,10 +427,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
             // Remember which key is the demo one (a hash, not the key) so the
             // card can say it expires. A pasted key never matches it.
             await this._context.workspaceState.update(MEMORY_DEMO_STATE_KEY, demoMarkerFor(demo.key, demo.ttlHours, Date.now()));
-            this._view?.webview.postMessage({
-              command: 'syntheticmemDemoKey', ok: true,
-              key: demo.key, ttlHours: demo.ttlHours ?? 24,
-            });
+            const enabled = await this._enableSyntheticmem(demo.key);
+            if (!enabled.ok) { throw new Error(enabled.error || 'Could not turn on the demo key.'); }
+            this._view?.webview.postMessage({ command: 'syntheticmemDemoKey', ok: true, ttlHours: demo.ttlHours ?? 24 });
           } catch (err) {
             this._view?.webview.postMessage({
               command: 'syntheticmemDemoKey', ok: false,
@@ -618,6 +602,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       this._settingsWatcher?.dispose(); this._settingsWatcher = undefined;
       this._presenceWatcher?.dispose(); this._presenceWatcher = undefined;
       this._mcpWatcher?.dispose(); this._mcpWatcher = undefined;
+      if (this._presenceTimer) { clearTimeout(this._presenceTimer); this._presenceTimer = undefined; }
       this._lastConnections = '';
       if (this._pollTimer) { clearInterval(this._pollTimer); this._pollTimer = undefined; }
       // Clear the view reference so any late async postMessage (opencode models
@@ -644,9 +629,10 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     this._loopState = state;
     this._loopTask = task;
     // A new Start reports its own WebSocket lines; a stopped loop has no socket.
-    // "removed" stays until the next Start so the card can say why it is offline.
-    if (previous === 'idle' && state !== 'idle') { this._wsSignal = undefined; }
-    if (state === 'idle' && this._wsSignal !== 'removed') { this._wsSignal = undefined; }
+    // "removed" stays after the loop stops so the card can say why; it only
+    // counts while the binding is still that agent (connectionState wsDescribes).
+    if (previous === 'idle' && state !== 'idle') { this._ws = undefined; }
+    if (state === 'idle' && this._ws?.state !== 'removed') { this._ws = undefined; }
     // Re-read TODO.md from disk so the sidebar always reflects the latest file
     // state (e.g. a task the loop just marked done). _refreshTasks() calls _push().
     this._refreshTasks();
@@ -658,9 +644,11 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
    * not expose its socket, so its WebSocket lines are the live office status.
    */
   noteLoopLog(line: string): void {
-    const signal = classifyLoopLog(line);
-    if (!signal || signal === this._wsSignal) { return; }
-    this._wsSignal = signal;
+    const event = classifyLoopLog(line);
+    if (!event) { return; }
+    const next = mergeWsSignal(this._ws, event);
+    if (JSON.stringify(next) === JSON.stringify(this._ws)) { return; }
+    this._ws = next;
     void this.refreshConnections();
   }
 
@@ -691,18 +679,21 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     if (root) {
       office = resolveOfficeConnection(await collectOfficeSources(this._context, root, {
         loopState: this._loopState,
-        ...(this._wsSignal ? { ws: this._wsSignal } : {}),
+        ...(this._ws ? { ws: this._ws } : {}),
       }));
       memory = resolveMemoryConnection(await collectMemorySources(this._context, root));
     }
     this._office = office;
     this._memory = memory;
+    this._noteBindingChanges(office, memory);
+    this._armPresenceTimer(office);
     const payload = {
       command: 'connections',
       officeHtml: renderOfficeCard(office, latestSignIn('office'), !!root),
       memoryHtml: renderMemoryPanel(memory, latestSignIn('memory')),
       memoryBadgeHtml: renderMemoryBadge(memory),
       memoryConnected: !!memory?.connected,
+      memoryHasEntry: !!memory && (memory.connected || memory.off),
     };
     const json = JSON.stringify(payload);
     if (!force && json === this._lastConnections) { return; }
@@ -710,9 +701,48 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     await this._view?.webview.postMessage(payload);
   }
 
+  /**
+   * A new binding (sign-in, pasted invite, CLI connect, Disconnect) starts
+   * clean: an old "Removed" from a stopped loop and an old sign-in error no
+   * longer describe it.
+   */
+  private _noteBindingChanges(office: OfficeConnection | undefined, memory: MemoryConnection | undefined): void {
+    const officeKey = office?.connected ? `${office.host}|${office.agentSlug}|${office.tokenHint}` : '';
+    if (officeKey !== this._officeBinding) {
+      const hadBinding = this._officeBinding !== '';
+      this._officeBinding = officeKey;
+      if (hadBinding && this._loopState === 'idle' && this._ws?.state === 'removed') { this._ws = undefined; }
+      const event = latestSignIn('office');
+      if (officeKey && event && (event.phase === 'failed' || event.phase === 'cancelled')) { clearSignIn('office'); }
+    }
+    const memoryKey = memory?.connected ? `${memory.host}|${memory.tokenHint}` : '';
+    if (memoryKey !== this._memoryBinding) {
+      this._memoryBinding = memoryKey;
+      const event = latestSignIn('memory');
+      if (memoryKey && event && (event.phase === 'failed' || event.phase === 'cancelled')) { clearSignIn('memory'); }
+    }
+  }
+
+  /**
+   * "Online" from another process's presence lock ends when the lock goes
+   * stale (a crashed loop stops rewriting it, and then no file event comes).
+   * One timer for that moment, not polling.
+   */
+  private _armPresenceTimer(office: OfficeConnection | undefined): void {
+    if (this._presenceTimer) { clearTimeout(this._presenceTimer); this._presenceTimer = undefined; }
+    if (!office?.presenceUntil || !this._view) { return; }
+    const wait = Math.max(0, office.presenceUntil - Date.now()) + 1_000;
+    this._presenceTimer = setTimeout(() => {
+      this._presenceTimer = undefined;
+      void this.refreshConnections();
+    }, wait);
+  }
+
   private _onSignInEvent(event: SignInEvent): void {
     // The card shows a finished connection itself; only a spinner or a problem needs the event.
     if (event.phase === 'connected' || event.phase === 'idle') { clearSignIn(event.target); }
+    // A finished office sign-in is a new binding: a stopped loop's "Removed" is about the old one.
+    if (event.phase === 'connected' && event.target === 'office' && this._loopState === 'idle') { this._ws = undefined; }
     void this.refreshConnections(true);
   }
 
@@ -720,8 +750,20 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     const notConnected: OfficeConnection = {
       connected: false, setup: 'folder', managed: false, selfHosted: false,
       status: 'offline', statusLabel: 'Not connected', canDisconnect: false,
+      onlineElsewhere: false, canRestart: false,
     };
+    const noMemory: MemoryConnection = { connected: false, off: false, statusLabel: 'Not connected' };
     const loopBusy = (): boolean => taskLoopRunner.state !== 'idle';
+    const stopLoop = async (): Promise<void> => {
+      if (taskLoopRunner.state === 'running' || taskLoopRunner.state === 'paused') {
+        await vscode.commands.executeCommand('autodev.stopTaskLoop');
+      }
+      // The stop tells the office "offline" before it closes the socket. Bounded wait.
+      for (let waited = 0; loopBusy() && waited < 10_000; waited += 200) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      if (loopBusy()) { this._logLine(`Office: the loop is still ${taskLoopRunner.state} after 10 s; going on.`); }
+    };
     return {
       workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
       runConnect: (mode) => vscode.commands.executeCommand('autodev.connectOffice', mode),
@@ -744,16 +786,23 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         return picked === action;
       },
       loopActive: loopBusy,
-      stopLoop: async () => {
-        if (taskLoopRunner.state === 'running' || taskLoopRunner.state === 'paused') {
-          await vscode.commands.executeCommand('autodev.stopTaskLoop');
-        }
-        // The stop tells the office "offline" before it closes the socket. Bounded wait.
-        for (let waited = 0; loopBusy() && waited < 10_000; waited += 200) {
-          await new Promise((resolve) => setTimeout(resolve, 200));
-        }
+      stopLoop,
+      restartLoop: async () => {
+        await stopLoop();
+        if (loopBusy()) { return; }
+        // Start injects this workspace's OAuth record and reads the current binding.
+        await vscode.commands.executeCommand('autodev.startTaskLoop');
       },
-      disconnectOffice: (root) => disconnectOffice(this._context, root),
+      memory: async () => {
+        await this.refreshConnections();
+        return this._memory ?? noMemory;
+      },
+      memoryKept: async () => { this._push(); },
+      disconnectOffice: async (root) => {
+        const result = await disconnectOffice(this._context, root);
+        this._ws = undefined;
+        return result;
+      },
       disconnectMemory: async (root) => {
         const removed = await disconnectSyntheticMem(this._context, root);
         await this._context.workspaceState.update(MEMORY_DEMO_STATE_KEY, undefined);
@@ -771,6 +820,51 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       },
     };
   }
+
+  /**
+   * Turn SyntheticMem on with `key`. Remote server spec from the CLI catalog
+   * (remoteServerSpec injects the bearer), written and synced exactly as
+   * enableCreativeApp does. MASKED_SECRET means "the key already saved here":
+   * the saved entry is switched back on and this workspace's OAuth record is
+   * kept, so a later Disconnect can still revoke that key. A different key
+   * replaces the OAuth record. The key is never logged.
+   */
+  private async _enableSyntheticmem(key: string): Promise<{ ok: boolean; error?: string }> {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const entry = remoteCatalogEntry('syntheticmem');
+    if (!root || !entry) { return { ok: false, error: 'Open a folder first.' }; }
+    if (!key) { return { ok: false, error: 'A key is required.' }; }
+    try {
+      const user = loadProjectUserMcp(root);
+      if (key === MASKED_SECRET) {
+        const saved = user[entry.id];
+        if (!saved) { return { ok: false, error: 'No key is saved here. Sign in, paste a key, or get a demo key.' }; }
+        const { enabled: _wasOff, ...on } = saved as typeof saved & { enabled?: boolean };
+        void _wasOff;
+        user[entry.id] = on;
+      } else {
+        let stored: ReturnType<typeof parseStoredMemoryToken>;
+        try { stored = parseStoredMemoryToken(await this._context.secrets.get(memorySecretKey(root))); } catch { stored = undefined; }
+        const ownSignIn = !!stored && stored.accessToken === key;
+        // A pasted key replaces this workspace's OAuth record so a later sync
+        // does not write the old bearer back.
+        if (!ownSignIn) { await clearMemoryOAuthSecret(this._context, root); }
+        const server = remoteServerSpec(entry, key);
+        if (ownSignIn && stored) { server.url = stored.mcpUrl; }
+        server._meta = { ...(server._meta || {}), catalogId: entry.id };
+        user[entry.id] = server;
+      }
+      saveProjectUserMcp(root, user);
+      try { applyAllSkills(root); applyMcpSkills(root, loadSettings()); } catch { /* ignore */ }
+      this._syncAndPushMcp();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err instanceof Error ? err.message : err) };
+    }
+  }
+
+  /** extension.ts passes its output-channel logger. */
+  setLogger(log: (msg: string) => void): void { this._logLine = log; }
 
   setClaudeActivity(activity: string | undefined): void {
     this._claudeActivity = activity;
@@ -1138,7 +1232,8 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     // mcpServers are sourced from <root>/.mcp.json (the official MCP file),
     // NOT .autodev/settings.json. The settings file no longer carries them.
     const userMcp = root ? loadProjectUserMcp(root) : {};
-    settings.mcpServers = userMcp;
+    // Bearer keys stay in the extension; the webview gets a mask (secretMasking.ts).
+    settings.mcpServers = maskMcpForWebview(userMcp);
     const allMcp = [
       ...DEFAULT_MCP_SERVERS.map(s => ({ name: s.name, command: s.command, args: s.args })),
       ...Object.entries(userMcp).map(([n, e]) => ({ name: n, command: e.command, args: e.args ?? [] })),
@@ -1187,7 +1282,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       loopState: this._loopState,
       loopTask: this._loopTask,
       claudeActivity: this._claudeActivity,
-      settings,
+      // The office key and invite URL stay in the extension: masked, plus "is set" flags.
+      settings: maskSettingsForWebview(settings),
+      secretsSet: settingsSecretFlags(settings),
       sessionId,
       sessionName: (root && sessionId) ? (getSessionName(root, sessionId) ?? null) : null,
       availableSessions,

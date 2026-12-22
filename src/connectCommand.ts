@@ -4,8 +4,9 @@ import { ConfigManager } from 'autodev-cli/configManager';
 import { loadSettings } from './settings';
 import { clearOfficeMcpOptOut } from './settingsIntent';
 import { clearCurrentOfficeSecret, protectCredentialCopies, registerOAuthUriHandler, startOAuthSignIn } from './oauthConnect';
-import { issuerOrigin, PIXEL_OFFICE_ISSUER as pixelOfficeIssuer, redactOAuthText, SYNTHETICMEM_ISSUER as syntheticMemIssuer, type OAuthScope } from './oauthClient';
+import { issuerOrigin, OFFICE_WEB_HINT_STATE_KEY, PIXEL_OFFICE_ISSUER as pixelOfficeIssuer, redactOAuthText, SYNTHETICMEM_ISSUER as syntheticMemIssuer, type OAuthScope } from './oauthClient';
 import { emitSignIn } from './signInEvents';
+import { collectOfficeSources, resolveOfficeConnection, webHintFromSetupUrl } from './connectionState';
 
 // ---------------------------------------------------------------------------
 // "Connect" command
@@ -124,6 +125,21 @@ async function connectOffice(
     mode = picked.mode;
   }
 
+  // The AutoDev app runs the office connection of an attached folder or an
+  // office character folder: it would rebind them on its next start anyway.
+  if (mode !== 'memory') {
+    let managed = false;
+    try {
+      const office = resolveOfficeConnection(await collectOfficeSources(context, root, { loopState: 'idle' }));
+      managed = office.managed && office.connected;
+    } catch { managed = false; }
+    if (managed) {
+      emitSignIn(mode, 'idle');
+      vscode.window.showInformationMessage('AutoDev: The AutoDev app runs this folder\'s office connection. Change it in the app.');
+      return;
+    }
+  }
+
   if (mode === 'paste') {
     await connectOfficeByUrl(context, deps);
     return;
@@ -214,6 +230,10 @@ async function connectOfficeByUrl(context: vscode.ExtensionContext, deps: Connec
         protectCredentialCopies(root);
         // Re-read the just-written settings to name the office in the toast.
         const s = loadSettings();
+        // A setup URL names the office web app (origin + /offices/<slug>/) for
+        // "Open office"; a WebSocket URL does not. Origin and slugs only.
+        const hint = isWs ? undefined : webHintFromSetupUrl(url, s.webhookSlug);
+        await context.workspaceState.update(OFFICE_WEB_HINT_STATE_KEY, hint);
         const slug = s.webhookSlug || 'office';
         emitSignIn('paste', 'connected', 'Connected.');
         onConnected(); // refresh the sidebar so SERVER/status shows connected

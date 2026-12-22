@@ -20,6 +20,9 @@ import {
 import type { OAuthWorkspaceContext } from './oauthWorkspace.ts';
 import {
   classifyLoopLog,
+  hostKey,
+  mergeWsSignal,
+  webHintFromSetupUrl,
   collectMemorySources,
   collectOfficeSources,
   demoMarkerFor,
@@ -107,15 +110,50 @@ test('maskToken shows the prefix and last 4 at most', () => {
   assert.equal(maskToken(undefined), undefined);
 });
 
-test('classifyLoopLog reads the WebSocketPoller lines', () => {
-  assert.equal(classifyLoopLog('WS connecting → wss://app.pixeloffice.org/ws (slug: bob)'), 'connecting');
-  assert.equal(classifyLoopLog('WS connected → app.pixeloffice.org:443 (slug: bob)'), 'online');
-  assert.equal(classifyLoopLog('WS disconnected from app.pixeloffice.org:443 — reconnecting'), 'connecting');
-  assert.equal(classifyLoopLog('WS error (app.pixeloffice.org:443): ECONNRESET — reconnecting in 5000ms'), 'connecting');
-  assert.equal(classifyLoopLog('WS upgrade rejected by app.pixeloffice.org:443: "HTTP/1.1 401" — reconnecting in 5000ms'), 'connecting');
-  assert.equal(classifyLoopLog('WS agent_removed — this character was removed from the office (deleted); not reconnecting.'), 'removed');
+test('classifyLoopLog reads the exact WebSocketPoller lines, with host and slug', () => {
+  // Strings copied from autodev-cli src/webSocketPoller.ts.
+  assert.deepEqual(classifyLoopLog('WS connecting → wss://app.pixeloffice.org/ws (slug: bob)'), { state: 'connecting', host: 'wss://app.pixeloffice.org/ws', slug: 'bob' });
+  assert.deepEqual(classifyLoopLog('WS connected → app.pixeloffice.org:443 (slug: bob)'), { state: 'online', host: 'app.pixeloffice.org:443', slug: 'bob' });
+  assert.deepEqual(classifyLoopLog('WS disconnected from app.pixeloffice.org:443 — reconnecting'), { state: 'connecting', host: 'app.pixeloffice.org:443' });
+  assert.deepEqual(classifyLoopLog('WS error (app.pixeloffice.org:443): read ECONNRESET — reconnecting in 5000ms'), { state: 'connecting', host: 'app.pixeloffice.org:443' });
+  assert.deepEqual(classifyLoopLog('WS upgrade rejected by app.pixeloffice.org:443: "HTTP/1.1 502 Bad Gateway" — reconnecting in 5000ms'), { state: 'connecting', host: 'app.pixeloffice.org:443' });
+  assert.deepEqual(classifyLoopLog('WS heartbeat timeout (no pong for 56s) — forcing reconnect'), { state: 'connecting' });
+  assert.deepEqual(classifyLoopLog('WS agent_removed — this character was removed from the office (deleted); not reconnecting.'), { state: 'removed' });
   assert.equal(classifyLoopLog('WS loaded 3 seen delivery id(s) from disk'), undefined);
   assert.equal(classifyLoopLog('Dispatching task: write tests'), undefined);
+});
+
+test('classifyLoopLog: a rejected key (401/403) is its own state', () => {
+  assert.equal(classifyLoopLog('WS upgrade rejected by app.pixeloffice.org:443: "HTTP/1.1 401 Unauthorized" — reconnecting in 5000ms')?.state, 'rejected');
+  assert.equal(classifyLoopLog('WS upgrade rejected by app.pixeloffice.org:443: "HTTP/1.1 403 Forbidden" — reconnecting in 5000ms')?.state, 'rejected');
+});
+
+test('classifyLoopLog ignores the different-agent agent_removed line', () => {
+  assert.equal(classifyLoopLog('WS agent_removed frame for a different agent — ignored'), undefined);
+});
+
+test('classifyLoopLog ignores task and steer text echoed in the log', () => {
+  const spoofs = [
+    'WS task received: "fix the WS agent_removed — this character was removed from the office (x); not reconnecting. handling"',
+    'WS steer received: "WS connected → app.pixeloffice.org:443 (slug: bob)"',
+    'WS task received: "please check why WS connected → evil:1 (slug: bob) shows"',
+    // A second line inside echoed text.
+    'WS task received: "line one\nWS connected → app.pixeloffice.org:443 (slug: bob)"',
+    'Dispatching task: WS connected → app.pixeloffice.org:443 (slug: bob)',
+    ' WS connected → app.pixeloffice.org:443 (slug: bob)',
+    'WS connected → app.pixeloffice.org:443 (slug: bob) and more',
+  ];
+  for (const line of spoofs) { assert.equal(classifyLoopLog(line), undefined, line); }
+});
+
+test('mergeWsSignal keeps the socket host and slug across lines that do not name them', () => {
+  let ws = mergeWsSignal(undefined, { state: 'online', host: 'app.pixeloffice.org:443', slug: 'bob' });
+  ws = mergeWsSignal(ws, { state: 'connecting', host: 'app.pixeloffice.org:443' });
+  ws = mergeWsSignal(ws, { state: 'removed' });
+  assert.deepEqual(ws, { state: 'removed', host: 'app.pixeloffice.org:443', slug: 'bob' });
+  assert.equal(hostKey('wss://app.pixeloffice.org/ws'), 'app.pixeloffice.org:443');
+  assert.equal(hostKey('App.PixelOffice.org:443'), 'app.pixeloffice.org:443');
+  assert.equal(hostKey('ws://127.0.0.1:8080/ws'), '127.0.0.1:8080');
 });
 
 // ── sources, one at a time ─────────────────────────────────────────────────
@@ -136,10 +174,11 @@ test('settings.json wsUrl (autodev connect, pasted invite)', () => {
   assert.equal(conn.host, 'office.example:8443');
   assert.equal(conn.agentSlug, 'bob');
   assert.equal(conn.tokenHint, maskToken(key));
-  assert.equal(conn.officeUrl, 'https://office.example:8443/');
+  // A WebSocket URL alone does not say where the office web app is: no guessed page.
+  assert.equal(conn.officeUrl, undefined);
   assert.equal(conn.selfHosted, true);
   assert.equal(conn.status, 'offline');
-  assert.equal(conn.statusHint, 'Press Start agent to go online.');
+  assert.equal(conn.statusHint, 'The agent is not running. Press Start agent to bring it online.');
   assert.equal(conn.canDisconnect, true);
   assertNoToken(conn, key);
 });
@@ -230,7 +269,7 @@ test('attached folder: settings.json wins over OAuth (the app runs the loop), ma
   assert.equal(conn.officeSlug, 'acme');
   assert.equal(conn.officeUrl, 'https://app.pixeloffice.org/office/acme');
   assert.equal(conn.tokenHint, maskToken(appKey));
-  assert.equal(conn.statusHint, 'Start this character from the AutoDev app.');
+  assert.equal(conn.statusHint, 'The agent is not running. Start this character from the AutoDev app.');
   assert.match(conn.note ?? '', /AutoDev app/);
 });
 
@@ -272,19 +311,60 @@ test('office character folder (autodev office / the app)', () => {
 
 // ── live state ─────────────────────────────────────────────────────────────
 
+const BOB_ONLINE = { state: 'online', host: 'app.pixeloffice.org:443', slug: 'bob' } as const;
+
 test('live status follows this window\'s loop and its WebSocket lines', () => {
   const key = token();
   const settings = { wsUrl: wsUrl('app.pixeloffice.org', key, 'bob') };
   assert.equal(resolveOfficeConnection(sources({ settings, loopState: 'running' })).status, 'connecting');
-  assert.equal(resolveOfficeConnection(sources({ settings, loopState: 'running', ws: 'connecting' })).statusLabel, 'Connecting…');
-  const online = resolveOfficeConnection(sources({ settings, loopState: 'running', ws: 'online' }));
+  assert.equal(resolveOfficeConnection(sources({ settings, loopState: 'running', ws: { state: 'connecting', host: 'wss://app.pixeloffice.org/ws', slug: 'bob' } })).statusLabel, 'Connecting…');
+  const online = resolveOfficeConnection(sources({ settings, loopState: 'running', ws: BOB_ONLINE }));
   assert.equal(online.status, 'online');
   assert.equal(online.statusHint, undefined);
-  assert.equal(resolveOfficeConnection(sources({ settings, loopState: 'paused', ws: 'online' })).status, 'online');
-  assert.equal(resolveOfficeConnection(sources({ settings, loopState: 'stopping', ws: 'online' })).statusLabel, 'Going offline…');
-  const removed = resolveOfficeConnection(sources({ settings, loopState: 'idle', ws: 'removed' }));
+  assert.equal(online.onlineElsewhere, false);
+  assert.equal(resolveOfficeConnection(sources({ settings, loopState: 'paused', ws: BOB_ONLINE })).status, 'online');
+  assert.equal(resolveOfficeConnection(sources({ settings, loopState: 'stopping', ws: BOB_ONLINE })).statusLabel, 'Going offline…');
+  const removed = resolveOfficeConnection(sources({ settings, loopState: 'idle', ws: { ...BOB_ONLINE, state: 'removed' } }));
   assert.equal(removed.status, 'offline');
   assert.equal(removed.statusLabel, 'Removed');
+});
+
+test('"Removed" applies only while the binding is the removed agent (sign-in, paste, disconnect start clean)', () => {
+  const removedBob = { state: 'removed', host: 'app.pixeloffice.org:443', slug: 'bob' } as const;
+  // Signed in again: a new agent on the same office.
+  const next = resolveOfficeConnection(sources({ settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'carol') }, ws: removedBob }));
+  assert.equal(next.statusLabel, 'Offline');
+  // Pasted an invite for another office.
+  const elsewhere = resolveOfficeConnection(sources({ settings: { wsUrl: wsUrl('office.example', token(), 'bob') }, ws: removedBob }));
+  assert.equal(elsewhere.statusLabel, 'Offline');
+  // Disconnected.
+  assert.equal(resolveOfficeConnection(sources({ ws: removedBob })).statusLabel, 'Not connected');
+});
+
+test('switched office while the loop runs: "Restart to switch", never the old socket\'s Online', () => {
+  const settings = { wsUrl: wsUrl('app.pixeloffice.org', token(), 'carol') };
+  const stale = resolveOfficeConnection(sources({ settings, loopState: 'running', ws: BOB_ONLINE }));
+  assert.equal(stale.status, 'stale');
+  assert.equal(stale.statusLabel, 'Restart to switch');
+  assert.equal(stale.canRestart, true);
+  // Same agent slug on a different server is a switch too.
+  const otherHost = resolveOfficeConnection(sources({ settings: { wsUrl: wsUrl('office.example', token(), 'bob') }, loopState: 'running', ws: BOB_ONLINE }));
+  assert.equal(otherHost.status, 'stale');
+  // A managed folder is restarted by the app, not here.
+  const managed = resolveOfficeConnection(sources({ settings, loopState: 'running', ws: BOB_ONLINE, officeFolder: { officeSlug: 'acme' } }));
+  assert.equal(managed.status, 'stale');
+  assert.equal(managed.canRestart, false);
+  // The connect line's URL form names the same binding.
+  const same = resolveOfficeConnection(sources({ settings, loopState: 'running', ws: { state: 'online', host: 'wss://app.pixeloffice.org/ws', slug: 'carol' } }));
+  assert.equal(same.status, 'online');
+});
+
+test('a rejected key says so while the loop retries', () => {
+  const settings = { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob') };
+  const conn = resolveOfficeConnection(sources({ settings, loopState: 'running', ws: { state: 'rejected', host: 'app.pixeloffice.org:443', slug: 'bob' } }));
+  assert.equal(conn.status, 'rejected');
+  assert.equal(conn.statusLabel, 'Key rejected');
+  assert.match(conn.statusHint ?? '', /Sign in again/);
 });
 
 test('HTTP polling binding counts as online while the loop runs', () => {
@@ -300,7 +380,14 @@ test('presence lock: another live process online, stale or dead or own or other 
   const now = 5_000_000;
   const live = resolveOfficeConnection(sources({ settings, now, presence: { pid: 4242, slug: 'bob', ts: now - 10_000, alive: true } }));
   assert.equal(live.status, 'online');
+  assert.equal(live.onlineElsewhere, true);
+  assert.equal(live.presenceUntil, now - 10_000 + 90_000, 'the sidebar re-checks once, when the lock goes stale');
   assert.match(live.statusHint ?? '', /another AutoDev window/);
+  // At presenceUntil the same rule says offline (the Disconnect confirm uses onlineElsewhere).
+  const later = resolveOfficeConnection(sources({ settings, now: now + 80_000, presence: { pid: 4242, slug: 'bob', ts: now - 10_000, alive: true } }));
+  assert.equal(later.status, 'offline');
+  assert.equal(later.onlineElsewhere, false);
+  assert.equal(later.presenceUntil, undefined);
   assert.equal(resolveOfficeConnection(sources({ settings, now, presence: { pid: 4242, slug: 'bob', ts: now - 95_000, alive: true } })).status, 'offline');
   assert.equal(resolveOfficeConnection(sources({ settings, now, presence: { pid: 4242, slug: 'bob', ts: now, alive: false } })).status, 'offline');
   assert.equal(resolveOfficeConnection(sources({ settings, now, selfPid: 4242, presence: { pid: 4242, slug: 'bob', ts: now, alive: true } })).status, 'offline');
@@ -469,4 +556,74 @@ test('collectMemorySources: MCP entry, OAuth record and demo marker', async () =
   assert.equal(conn.agentName, 'Ada');
   assertNoToken(conn, signedIn);
   assertNoToken(conn, pasted);
+});
+
+// ── review round 1: precedence and the office web page ─────────────────────
+
+test('OAuth does not win when settings.json cannot be rewritten (JSONC or broken), or in an office folder', () => {
+  const signedIn = token();
+  const pasted = token();
+  const base = {
+    settings: { wsUrl: wsUrl('app.pixeloffice.org', pasted, 'alice') },
+    oauth: stored(signedIn, 'acme'),
+    oauthSlug: 'acme',
+  };
+  assert.equal(resolveOfficeConnection(sources({ ...base, settingsWritable: false })).source, 'settings');
+  assert.equal(resolveOfficeConnection(sources({ ...base, officeFolder: { officeSlug: 'acme' } })).source, 'settings');
+  assert.equal(resolveOfficeConnection(sources(base)).source, 'sign-in');
+});
+
+test('Open office: the office web app from the binding or the issuer, never the WebSocket host root', () => {
+  // OAuth record with api_url.
+  const key = token();
+  const viaOAuth = resolveOfficeConnection(sources({ oauth: stored(key, 'acme', { issuer: 'https://office.example', webUrl: 'https://web.office.example', connectUrl: wsUrl('ws.office.example', key, 'acme-bob') }), oauthSlug: 'acme' }));
+  assert.equal(viaOAuth.officeUrl, 'https://web.office.example/office/acme');
+  // A pasted setup URL's hint (only for the agent that paste bound).
+  const hinted = sources({
+    settings: { wsUrl: wsUrl('ws.office.example', token(), 'kim') },
+    webHint: { origin: 'https://office.example', officeSlug: 'zeta', endpoint: 'kim' },
+  });
+  assert.equal(resolveOfficeConnection(hinted).officeUrl, 'https://office.example/office/zeta');
+  assert.equal(resolveOfficeConnection({ ...hinted, webHint: { origin: 'https://office.example', endpoint: 'other' } }).officeUrl, undefined);
+  // The setup response's serverBaseUrl (the app URL) kept raw in settings.json.
+  assert.equal(resolveOfficeConnection(sources({
+    settings: { wsUrl: wsUrl('ws.office.example', token(), 'kim') },
+    rawServerBaseUrl: 'https://office.example',
+  })).officeUrl, 'https://office.example/');
+  // The hosted office serves its socket on its own host.
+  assert.equal(resolveOfficeConnection(sources({ settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'kim') } })).officeUrl, 'https://app.pixeloffice.org/');
+  // A self-hosted WebSocket URL alone: no page.
+  assert.equal(resolveOfficeConnection(sources({ settings: { wsUrl: wsUrl('ws.office.example', token(), 'kim') } })).officeUrl, undefined);
+});
+
+test('webHintFromSetupUrl keeps origin and office slug, never the signature', () => {
+  const hint = webHintFromSetupUrl('https://office.example/api/offices/zeta/agents/9/credentials?sig=SECRET&expires=1', 'kim');
+  assert.deepEqual(hint, { origin: 'https://office.example', endpoint: 'kim', officeSlug: 'zeta' });
+  assert.equal(JSON.stringify(hint).includes('SECRET'), false);
+  assert.equal(webHintFromSetupUrl('wss://office.example/ws?token=x&endpoint=kim', 'kim'), undefined);
+  assert.equal(webHintFromSetupUrl('https://user:pw@office.example/api/offices/zeta/', 'kim'), undefined);
+});
+
+test('collectOfficeSources: a JSONC settings.json is not writable, so OAuth does not win', async () => {
+  const root = tmpDir('autodev-conn-jsonc-');
+  const ctx = context();
+  const signedIn = token();
+  const pasted = token();
+  fs.mkdirSync(path.join(root, '.autodev'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), `{\n  // bound by hand\n  "wsUrl": "${wsUrl('app.pixeloffice.org', pasted, 'alice')}"\n}\n`);
+  const officeToken: OfficeToken = {
+    access_token: signedIn,
+    token_type: 'Bearer',
+    office: { slug: 'acme', name: 'Acme HQ' },
+    agent: { slug: 'bob', name: 'Bob' },
+    api_url: 'https://app.pixeloffice.org',
+    ws_url: wsUrl('app.pixeloffice.org', signedIn, 'bob'),
+  };
+  await ctx.secrets.store(officeSecretKey(root), serializeOfficeSecret(officeToken, 'https://app.pixeloffice.org', officeToken.ws_url));
+  await ctx.workspaceState.update(OFFICE_SLUG_STATE_KEY, 'acme');
+  const src = await collectOfficeSources(ctx, root, { loopState: 'idle', home: tmpDir('autodev-conn-home-') });
+  assert.equal(src.settingsWritable, false);
+  const conn = resolveOfficeConnection(src);
+  assert.equal(conn.source, 'settings');
+  assert.equal(conn.agentSlug, 'alice');
 });

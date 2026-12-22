@@ -20,11 +20,14 @@ const CONNECTED: OfficeConnection = {
   status: 'online',
   statusLabel: 'Online',
   canDisconnect: true,
+  onlineElsewhere: false,
+  canRestart: false,
 };
 
 const NONE: OfficeConnection = {
   connected: false, setup: 'folder', managed: false, selfHosted: false,
   status: 'offline', statusLabel: 'Not connected', canDisconnect: false,
+  onlineElsewhere: false, canRestart: false,
 };
 
 function event(over: Partial<SignInEvent>): SignInEvent {
@@ -77,7 +80,7 @@ test('office card ignores a SyntheticMem sign-in', () => {
 
 test('office card, connected: says so plainly, names office, agent, server, key hint, live status', () => {
   const html = renderOfficeCard(CONNECTED, undefined);
-  assert.match(html, /Connected to <strong>Acme HQ<\/strong>/);
+  assert.match(html, /Online in <strong>Acme HQ<\/strong>/);
   assert.match(html, /<dt>Agent<\/dt><dd>Bob <span class="oc-muted">\(acme-bob\)<\/span><\/dd>/);
   // A name that only differs in case from the slug is shown once.
   assert.match(renderOfficeCard({ ...CONNECTED, agentSlug: 'bob' }, undefined), /<dt>Agent<\/dt><dd>Bob<\/dd>/);
@@ -92,7 +95,7 @@ test('office card, connected: says so plainly, names office, agent, server, key 
 
 test('office card, connected without names: falls back to the host', () => {
   const html = renderOfficeCard({ ...CONNECTED, officeName: undefined, officeSlug: undefined, agentName: undefined, source: 'settings' }, undefined);
-  assert.match(html, /Connected to the office at <strong>app\.pixeloffice\.org<\/strong>/);
+  assert.match(html, /Online in the office at <strong>app\.pixeloffice\.org<\/strong>/);
   assert.equal(html.includes('<dt>Server</dt>'), false, 'the host is not repeated');
   assert.match(html, /from settings/);
 });
@@ -133,7 +136,7 @@ test('memory panel, signed in: Connected as the agent, Disconnect, no nudge to s
   const html = renderMemoryPanel(MEM_SIGNED_IN, undefined);
   assert.match(html, /Connected as <strong>Ada<\/strong>/);
   assert.match(html, /agt_…1a2b/);
-  assert.deepEqual(actions(html), ['disconnectMemory', 'toggleMemoryKeyForm']);
+  assert.deepEqual(actions(html), ['toggleMemoryKeyForm', 'disconnectMemory'], 'destructive action last, as on the office card');
   assert.equal(renderMemoryBadge(MEM_SIGNED_IN), '<span class="mcp-badge ok">Connected</span>');
   assertCspSafe(html);
 });
@@ -144,7 +147,7 @@ test('memory panel, demo key: keeps the demo path, says when it expires, offers 
   const html = renderMemoryPanel(demo, undefined, now);
   assert.match(html, /free demo key/);
   assert.match(html, /about 5 h left/);
-  assert.deepEqual(actions(html), ['signInMemory', 'disconnectMemory', 'toggleMemoryKeyForm']);
+  assert.deepEqual(actions(html), ['signInMemory', 'toggleMemoryKeyForm', 'disconnectMemory']);
   assert.match(renderMemoryBadge(demo), /Demo key/);
   const expired = renderMemoryPanel({ ...demo, expired: true, statusLabel: 'Demo expired' }, undefined, now + 6 * 3_600_000);
   assert.match(expired, /has expired/);
@@ -166,4 +169,33 @@ test('memory panel, switched off: Turn on with the saved key', () => {
   const off: MemoryConnection = { connected: false, off: true, statusLabel: 'Off' };
   assert.deepEqual(actions(renderMemoryPanel(off, undefined)), ['turnOnMemory', 'signInMemory']);
   assert.match(renderMemoryBadge(off), />Off</);
+});
+
+test('office card: the first line and the header chip come from one status', () => {
+  const cases: Array<[OfficeConnection['status'], string, RegExp]> = [
+    ['online', 'Online', /Online in <strong>Acme HQ/],
+    ['connecting', 'Connecting…', /Connecting to <strong>Acme HQ<\/strong>…/],
+    ['offline', 'Offline', /Linked to <strong>Acme HQ/],
+    ['stale', 'Restart to switch', /Linked to <strong>Acme HQ/],
+    ['rejected', 'Key rejected', /Linked to <strong>Acme HQ/],
+    ['unknown', 'Via the AutoDev app', /Linked to <strong>Acme HQ/],
+  ];
+  for (const [status, label, lead] of cases) {
+    const html = renderOfficeCard({ ...CONNECTED, status, statusLabel: label }, undefined);
+    assert.match(html, lead, status);
+    assert.match(html, new RegExp(`oc-status oc-${status}"><span class="oc-dot" aria-hidden="true"></span>${label}`), status);
+    assert.equal(/Connected to/.test(html), false, 'no "Connected to" next to an Offline chip');
+  }
+});
+
+test('office card: "Restart to switch" puts Restart agent first; "Key rejected" puts Sign in again first', () => {
+  const stale = renderOfficeCard({ ...CONNECTED, status: 'stale', statusLabel: 'Restart to switch', canRestart: true }, undefined);
+  assert.deepEqual(actions(stale), ['restartAgent', 'openOffice', 'switchOffice', 'disconnectOffice']);
+  assert.match(stale, /class="oc-btn oc-primary" data-oc-action="restartAgent"/);
+  assert.match(stale, /class="oc-btn" data-oc-action="openOffice"/, 'one primary only');
+  const rejected = renderOfficeCard({ ...CONNECTED, status: 'rejected', statusLabel: 'Key rejected', selfHosted: true }, undefined);
+  assert.deepEqual(actions(rejected), ['retrySignIn', 'openOffice', 'switchOffice', 'disconnectOffice']);
+  assert.match(rejected, /data-oc-action="retrySignIn" data-mode="office-custom"/);
+  // No office web page known: no Open office button.
+  assert.deepEqual(actions(renderOfficeCard({ ...CONNECTED, officeUrl: undefined }, undefined)), ['switchOffice', 'disconnectOffice']);
 });

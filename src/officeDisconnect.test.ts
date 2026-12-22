@@ -154,3 +154,44 @@ test('unbindOfficeSettings migrates a legacy .vscode/autodev.json binding', () =
   assert.equal(loadSettingsForRoot(root).loopInterval, 9);
   assert.equal(unbindOfficeSettings(root), false, 'a second unbind changes nothing');
 });
+
+test('Disconnect checks settings.json first: a JSONC or broken file keeps the secret, the slug and the binding', async () => {
+  for (const kind of ['jsonc', 'broken'] as const) {
+    const root = makeRoot();
+    const context = ctx();
+    const key = token();
+    const office: OfficeToken = {
+      access_token: key,
+      token_type: 'Bearer',
+      office: { slug: 'acme', name: 'Acme HQ' },
+      agent: { slug: 'bob', name: 'Bob' },
+      api_url: 'https://app.pixeloffice.org',
+      ws_url: `wss://app.pixeloffice.org/ws?token=${key}&endpoint=bob`,
+    };
+    await applyOfficeConnection(context, root, office, 'https://app.pixeloffice.org');
+    const file = path.join(root, '.autodev', 'settings.json');
+    const before = kind === 'jsonc'
+      ? `{\n  // bound by hand\n  "wsUrl": "${office.ws_url}"\n}\n`
+      : `{ "wsUrl": "${office.ws_url}", `;
+    fs.writeFileSync(file, before);
+    await assert.rejects(disconnectOffice(context, root), (err: Error) => {
+      assert.match(err.message, kind === 'jsonc' ? /has comments/ : /not valid JSON/);
+      assert.match(err.message, /wsUrl/, 'the error names the keys to remove by hand');
+      assert.equal(err.message.includes(key), false, 'the error carries the key');
+      return true;
+    });
+    assert.equal(fs.readFileSync(file, 'utf8') === before, true, 'settings.json was changed');
+    assert.equal(context.secretsMap.has(officeSecretKey(root)), true, 'the secret was dropped before the refusal');
+    assert.equal(context.state.get(OFFICE_SLUG_STATE_KEY), 'acme');
+  }
+});
+
+test('Disconnect replaces settings.json in one step and leaves no temp file', async () => {
+  const root = makeRoot();
+  const context = ctx();
+  applyWsUrl(root, `wss://office.example/ws?token=${token()}&endpoint=kim`, { reenableOfficeMcp: true });
+  await disconnectOffice(context, root);
+  const leftovers = fs.readdirSync(path.join(root, '.autodev')).filter((name) => name.endsWith('.tmp'));
+  assert.deepEqual(leftovers, []);
+  assert.equal(fs.statSync(path.join(root, '.autodev', 'settings.json')).mode & 0o777, 0o600);
+});

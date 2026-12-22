@@ -32,9 +32,10 @@ function renderLoop(){
     btnEl.disabled=false;
     btnEl.onclick=function(){vscode.postMessage({command:'stopLoop'});};
   }else if(state.loopState==='running'){
-    // Loop is active but polling (no current task)
+    // Loop is running with no current task. Same words as the Pixel Office card:
+    // the agent is running (online, when the office card says so) and waiting.
     statusEl.className='loop-status idle-polling';
-    statusEl.innerHTML='&#9711; Idle &mdash; polling&hellip;';
+    statusEl.innerHTML='&#9711; Running &mdash; waiting for tasks&hellip;';
     btnEl.className='loop-btn stop';
     btnEl.innerHTML='&#9632; Stop';
     btnEl.disabled=false;
@@ -54,8 +55,9 @@ function renderLoop(){
     btnEl.innerHTML='&#9632; Stop';
     btnEl.disabled=true;
   }else{
+    // Stopped. The card says "The agent is not running" in the same words.
     statusEl.className='loop-status';
-    statusEl.innerHTML='&#9711; Idle';
+    statusEl.innerHTML='&#9711; Not running';
     btnEl.className='loop-btn';
     btnEl.innerHTML='&#9654; Start agent';
     // Gate Start on Step-0 provider readiness: if we probed and the CLI is

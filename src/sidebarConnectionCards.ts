@@ -119,11 +119,11 @@ export function renderOfficeCard(conn: OfficeConnection | undefined, signIn: Sig
   }
 
   const officeLabel = conn.officeName || conn.officeSlug;
-  const lead = officeLabel
-    ? `Connected to <strong>${escHtml(officeLabel)}</strong>`
+  const lead = leadFor(conn.status, conn.statusLabel, officeLabel
+    ? `<strong>${escHtml(officeLabel)}</strong>`
     : conn.host
-      ? `Connected to the office at <strong>${escHtml(conn.host)}</strong>`
-      : 'Connected to an office';
+      ? `the office at <strong>${escHtml(conn.host)}</strong>`
+      : 'an office');
   const agent = conn.agentName && conn.agentSlug && conn.agentName.toLowerCase() !== conn.agentSlug.toLowerCase()
     ? `${escHtml(conn.agentName)} <span class="oc-muted">(${escHtml(conn.agentSlug)})</span>`
     : conn.agentName || conn.agentSlug ? escHtml(conn.agentName || conn.agentSlug) : undefined;
@@ -142,8 +142,16 @@ export function renderOfficeCard(conn: OfficeConnection | undefined, signIn: Sig
   if (pending) {
     actions = pendingRow(pending);
   } else {
+    // One primary: the fix for a broken state comes first, else Open office.
     const parts: string[] = [];
-    if (conn.officeUrl) { parts.push(button('openOffice', 'Open office &#8599;', { kind: 'primary', title: conn.officeUrl })); }
+    let fix = '';
+    if (conn.canRestart) {
+      fix = button('restartAgent', 'Restart agent', { kind: 'primary', title: 'Stop the agent and start it in this office' });
+    } else if (conn.status === 'rejected' && !conn.managed) {
+      fix = button('retrySignIn', 'Sign in again', { kind: 'primary', mode: conn.selfHosted ? 'office-custom' : 'office' });
+    }
+    if (fix) { parts.push(fix); }
+    if (conn.officeUrl) { parts.push(button('openOffice', 'Open office &#8599;', { kind: fix ? undefined : 'primary', title: conn.officeUrl })); }
     if (!conn.managed) {
       parts.push(failed
         ? button('retrySignIn', 'Try again', { mode: failed.mode })
@@ -163,6 +171,18 @@ export function renderOfficeCard(conn: OfficeConnection | undefined, signIn: Sig
     + problem
     + actions
     + `</div></div>`;
+}
+
+/**
+ * The card's first line, from the same status as the header chip, so they
+ * never disagree ("Online" vs "Linked to … · Offline").
+ */
+function leadFor(status: string, statusLabel: string, nameHtml: string): string {
+  if (status === 'online') { return `Online in ${nameHtml}`; }
+  if (status === 'connecting') {
+    return statusLabel === 'Going offline…' ? `Leaving ${nameHtml}` : `Connecting to ${nameHtml}…`;
+  }
+  return `Linked to ${nameHtml}`;
 }
 
 function hoursLeft(expiresAt: number, now: number): string {
@@ -213,11 +233,12 @@ export function renderMemoryPanel(conn: MemoryConnection | undefined, signIn: Si
     if (pending) {
       parts.push(pendingRow(pending));
     } else {
+      // Same order as the office card: primary, then links, the destructive action last.
       if (conn.source === 'demo') {
         parts.push(button(failed ? 'retrySignIn' : 'signInMemory', failed ? 'Try again' : 'Sign in to keep memories', { kind: 'primary', mode: 'memory' }));
       }
-      parts.push(button('disconnectMemory', 'Disconnect', { kind: 'danger-link' }));
       parts.push(button('toggleMemoryKeyForm', 'Use a different key', { kind: 'link' }));
+      parts.push(button('disconnectMemory', 'Disconnect', { kind: 'danger-link' }));
     }
     const actions = pending ? parts.join('') : `<div class="oc-actions">${parts.join('')}</div>`;
     return `<div class="oc-mem oc-mem-on">`
@@ -262,7 +283,8 @@ export const connectionCardsCss = `
 #officeCard:empty{display:none}
 .oc-card{border:1px solid var(--vscode-panel-border);border-left-width:3px;border-radius:4px;background:var(--vscode-editor-background);overflow:hidden}
 .oc-card.oc-state-online{border-left-color:var(--vscode-testing-iconPassed,#388a34)}
-.oc-card.oc-state-connecting{border-left-color:var(--vscode-editorWarning-foreground,#cca700)}
+.oc-card.oc-state-connecting,.oc-card.oc-state-stale{border-left-color:var(--vscode-editorWarning-foreground,#cca700)}
+.oc-card.oc-state-rejected{border-left-color:var(--vscode-errorForeground,#c72e2e)}
 .oc-head{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;margin:0;border:0;border-radius:0;background:var(--vscode-sideBarSectionHeader-background,transparent);color:var(--vscode-foreground);font-family:var(--vscode-font-family);font-size:12px;text-align:left;cursor:pointer}
 .oc-head:hover{background:var(--vscode-list-hoverBackground)}
 .oc-head:focus-visible,.oc-btn:focus-visible,.oc-link:focus-visible{outline:1px solid var(--vscode-focusBorder);outline-offset:1px}
@@ -273,6 +295,8 @@ export const connectionCardsCss = `
 .oc-status.oc-online{color:var(--oc-ok)}
 .oc-status.oc-connecting{color:var(--oc-warn)}
 .oc-status.oc-connecting .oc-dot{animation:oc-pulse 1.2s ease-in-out infinite}
+.oc-status.oc-stale{color:var(--oc-warn)}
+.oc-status.oc-rejected{color:var(--oc-danger)}
 .oc-status.oc-offline .oc-dot,.oc-status.oc-unknown .oc-dot{background:transparent;border:1.5px solid currentColor;width:9px;height:9px}
 .oc-status.oc-none{font-weight:400}
 .oc-status.oc-none .oc-dot{display:none}
@@ -297,7 +321,7 @@ export const connectionCardsCss = `
 .oc-btn.oc-primary{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border-color:var(--vscode-button-background)}
 .oc-btn.oc-primary:hover:not(:disabled){background:var(--vscode-button-hoverBackground,var(--vscode-button-background))}
 /* Status colours pulled toward the theme foreground: AA contrast for 11px text on light and dark themes. */
-.oc-card,.oc-mem{--oc-danger:color-mix(in srgb,var(--vscode-errorForeground,#c72e2e) 72%,var(--vscode-foreground));--oc-ok:color-mix(in srgb,var(--vscode-testing-iconPassed,#388a34) 80%,var(--vscode-foreground));--oc-warn:color-mix(in srgb,var(--vscode-editorWarning-foreground,#cca700) 65%,var(--vscode-foreground))}
+.oc-card,.oc-mem{--oc-danger:color-mix(in srgb,var(--vscode-errorForeground,#c72e2e) 72%,var(--vscode-foreground));--oc-ok:color-mix(in srgb,var(--vscode-testing-iconPassed,#388a34) 80%,var(--vscode-foreground));--oc-warn:color-mix(in srgb,var(--vscode-editorWarning-foreground,#cca700) 60%,var(--vscode-foreground))}
 .oc-link.oc-link-danger,.oc-link.oc-link-danger:hover:not(:disabled){color:var(--oc-danger)}
 .oc-btn:disabled,.oc-link:disabled{opacity:.6;cursor:progress}
 .oc-link{padding:2px 0;margin:0;border:0;background:none;color:var(--vscode-textLink-foreground);font-family:var(--vscode-font-family);font-size:11px;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
@@ -315,7 +339,12 @@ export const connectionCardsCss = `
 #mcpSynthmem_form .mcp-card-actions{justify-content:flex-start;flex-wrap:wrap;gap:6px}
 #mcpSynthmem_form .mcp-install-btn{padding:4px 10px;font-size:11px}
 #mcpSynthmem_form .mcp-remove-btn{margin-left:auto}
+#mcpSynthmem_form .sm-key-hint{opacity:.7}
+#mcpSynthmem_form .sm-anchor{color:var(--vscode-textLink-foreground)}
+#mcpSynthmem_form .sm-saved{margin:-2px 0 6px;font-size:11px;color:var(--vscode-descriptionForeground)}
+#mcpSynthmem_status{font-size:11px;margin-top:6px;min-height:14px;color:var(--vscode-descriptionForeground)}
 .sm-hidden{display:none}
+.cfg-saved-hint{margin:-4px 0 8px;font-size:11px;line-height:1.45;color:var(--vscode-descriptionForeground)}
 #mcpSynthmem_badge:empty{display:none}
 @keyframes oc-spin{to{transform:rotate(360deg)}}
 @keyframes oc-pulse{0%,100%{opacity:1}50%{opacity:.35}}
@@ -364,6 +393,9 @@ function renderConnections(msg){
   if(!msg.memoryConnected){ _smFormOpen = false; }
   _memoryConnected = !!msg.memoryConnected;
   _applyMemoryForm();
+  // Nothing saved here: no Remove button.
+  var rm = document.getElementById('removeMcpSynthmemBtn');
+  if(rm){ rm.classList.toggle('sm-hidden', !msg.memoryHasEntry); }
 }
 document.addEventListener('click', function(e){
   var el = e.target && e.target.closest ? e.target.closest('[data-oc-action],[data-oc-toggle]') : null;

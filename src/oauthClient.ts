@@ -110,6 +110,8 @@ export interface StoredOfficeToken {
   officeName?: string;
   agentSlug?: string;
   agentName?: string;
+  /** The office web app (token `api_url`), for "Open office". http(s) only. */
+  webUrl?: string;
 }
 
 export interface StoredMemoryToken {
@@ -128,6 +130,13 @@ export const MEMORY_SECRET_PREFIX = 'autodev.syntheticmem:';
  * inject the same agent key.
  */
 export const OFFICE_SLUG_STATE_KEY = 'autodev.oauth.officeSlug';
+
+/**
+ * workspaceState key: the office web page learned from a pasted setup URL
+ * (`https://office.example/api/offices/<slug>/agents/<id>/credentials?sig=…`):
+ * `{ origin, officeSlug?, endpoint }`. No secret: origin, slugs only.
+ */
+export const OFFICE_WEB_HINT_STATE_KEY = 'autodev.office.webHint';
 
 /**
  * Shown when uiKind is web. vscode:// would open the desktop app, so the
@@ -588,6 +597,7 @@ export function serializeOfficeSecret(token: OfficeToken, issuer: string, connec
     officeName: token.office.name,
     agentSlug: token.agent.slug,
     agentName: token.agent.name,
+    webUrl: token.api_url,
   };
   return JSON.stringify(stored);
 }
@@ -609,6 +619,7 @@ export function parseStoredOfficeToken(raw: string | undefined): StoredOfficeTok
     const label = value[key];
     if (typeof label === 'string' && label.trim()) { stored[key] = label; }
   }
+  if (typeof value.webUrl === 'string' && /^https?:\/\//i.test(value.webUrl)) { stored.webUrl = value.webUrl; }
   return stored;
 }
 
