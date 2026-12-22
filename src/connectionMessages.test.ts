@@ -70,6 +70,7 @@ function fake(over: Partial<ConnectionDeps> & { officeState?: OfficeConnection; 
     disconnectMemory: () => { calls.push('disconnectMemory'); return Promise.resolve({ revoked: true }); },
     afterMemoryRemoved: () => { calls.push('afterMemoryRemoved'); return Promise.resolve(); },
     refresh: () => { calls.push('refresh'); return Promise.resolve(); },
+    checkMcp: () => { calls.push('checkMcp'); return Promise.resolve(); },
     notify: (kind, text) => { notes.push([kind, text]); },
     ...over,
   };
@@ -297,6 +298,18 @@ test('connectionsReady only re-renders (the webview asks once it has loaded)', a
   const f = fake();
   assert.equal(await handleConnectionMessage({ command: 'connectionsReady' }, f.deps), true);
   assert.deepEqual(f.calls, ['refresh']);
+});
+
+test('Check MCP setup runs the doctor command and re-renders; a failure is redacted', async () => {
+  const f = fake();
+  assert.equal(await handleConnectionMessage({ command: 'checkMcpSetup' }, f.deps), true);
+  assert.deepEqual(f.calls, ['checkMcp', 'refresh']);
+  const broken = fake({
+    checkMcp: () => { throw new Error('failed with agt_abcdefghijklmnop in the message'); },
+  });
+  assert.equal(await handleConnectionMessage({ command: 'checkMcpSetup' }, broken.deps), true);
+  assert.equal(broken.notes.some(([kind, text]) => kind === 'error' && !text.includes('agt_abcdefghijklmnop')), true);
+  assert.equal(broken.calls.includes('refresh'), true);
 });
 
 test('switch office: an agent stopped during the browser flow is not started again', async () => {

@@ -468,11 +468,15 @@ Grouped fields for provider, loop, office/Discord, MCP, RDP/VNC, and paths, with
 
 | Command | Icon |
 |---|---|
+| `AutoDev: Connect` | `$(plug)` |
+| `AutoDev: Check MCP setup` | `$(pulse)` |
 | `AutoDev: Start Task Loop` | `$(play)` |
 | `AutoDev: Stop Task Loop` | `$(stop)` |
 | `AutoDev: Open Settings` | `$(gear)` |
 | `AutoDev: Export Agent Backup (.zip)` | `$(archive)` |
 | `AutoDev: Import Agent Backup (.zip)` | `$(cloud-download)` |
+
+**AutoDev: Check MCP setup** runs the bundled CLI's `mcp doctor` for the open folder and shows whether its AutoDev and npx MCP servers will start. **Repair** is offered only when the doctor can fix it (an idle, incomplete copy of autodev-cli in the npx cache). The Pixel Office card shows the installed extension version. When the check says a server will not start, the Pixel Office and SyntheticMem cards link to the same command.
 
 ---
 

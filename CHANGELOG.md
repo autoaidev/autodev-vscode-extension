@@ -2,6 +2,12 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [Unreleased]
+
+### Added
+- **AutoDev: Check MCP setup.** Runs the bundled CLI's `autodev mcp doctor` for the open folder and shows the report in an MCP setup panel (and the AutoDev output channel). When the doctor marks a broken npx copy of AutoDev as repairable, **Repair** runs `autodev mcp doctor --repair` and nothing else. The Pixel Office and SyntheticMem cards show a **Check MCP setup** link when that check says a server will not start.
+- The Pixel Office card shows the installed extension version (`v1.0.397` and a tooltip), so a window pinned to an older VSIX is visible without opening the marketplace.
+
 ## [1.0.397] — 2026-12-22
 
 ### Changed

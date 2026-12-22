@@ -199,3 +199,49 @@ test('office card: "Restart to switch" puts Restart agent first; "Key rejected" 
   // No office web page known: no Open office button.
   assert.deepEqual(actions(renderOfficeCard({ ...CONNECTED, officeUrl: undefined }, undefined)), ['switchOffice', 'disconnectOffice']);
 });
+
+test('office card shows the installed extension version, escaped, with a pinned-install tooltip', () => {
+  const html = renderOfficeCard(NONE, undefined, true, { extensionVersion: '1.0.397' });
+  assert.match(html, /class="oc-ver"[^>]*>v1\.0\.397</);
+  assert.match(html, /title="AutoDev 1\.0\.397 — installed extension version\. An older number means this window is running a pinned install\."/);
+  assert.equal(actions(html).includes('checkMcpSetup'), false);
+  const nasty = renderOfficeCard(CONNECTED, undefined, true, { extensionVersion: '1.0.1"><img src=x>' });
+  assert.equal(nasty.includes('<img'), false);
+  assert.match(nasty, /v1\.0\.1&quot;&gt;&lt;img src=x&gt;/);
+  assertCspSafe(html);
+  assertCspSafe(nasty);
+});
+
+test('Check MCP setup link appears on the office and SyntheticMem cards only when MCP will not start', () => {
+  const broken = { mcpBroken: true };
+  assert.ok(actions(renderOfficeCard(NONE, undefined, true, broken)).includes('checkMcpSetup'));
+  assert.deepEqual(
+    actions(renderOfficeCard(CONNECTED, undefined, true, broken)),
+    ['openOffice', 'switchOffice', 'checkMcpSetup', 'disconnectOffice'],
+  );
+  // A sign-in still in progress keeps the spinner; the link waits.
+  assert.equal(actions(renderOfficeCard(NONE, event({ phase: 'pending' }), true, broken)).includes('checkMcpSetup'), false);
+  const memory = renderMemoryPanel(
+    { connected: true, off: false, source: 'sign-in', agentName: 'Ada', statusLabel: 'Connected' },
+    undefined,
+    0,
+    broken,
+  );
+  assert.deepEqual(actions(memory), ['toggleMemoryKeyForm', 'checkMcpSetup', 'disconnectMemory']);
+  assert.match(memory, />Check MCP setup</);
+  const quiet = renderMemoryPanel(
+    { connected: false, off: false, statusLabel: 'Not connected' },
+    undefined,
+  );
+  assert.equal(actions(quiet).includes('checkMcpSetup'), false);
+  const offPending = renderMemoryPanel(
+    { connected: false, off: true, statusLabel: 'Off' },
+    event({ target: 'memory', phase: 'pending' }),
+    0,
+    broken,
+  );
+  assert.equal(actions(offPending).includes('checkMcpSetup'), false);
+  assert.match(offPending, /oc-pending/);
+  assertCspSafe(memory);
+  assertCspSafe(offPending);
+});

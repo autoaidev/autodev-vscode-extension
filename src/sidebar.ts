@@ -34,6 +34,7 @@ import {
 } from './connectionState';
 import { CONNECTION_COMMANDS, handleConnectionMessage, switchOfficeChoices, type ConnectionDeps } from './connectionMessages';
 import { connectionCardsCss, connectionCardsScript, officeCardHtml, renderMemoryBadge, renderMemoryPanel, renderOfficeCard } from './sidebarConnectionCards';
+import { forgetMcpDoctor, mcpCardFlags, onMcpDoctorResult, runMcpDoctor, type DoctorSummary } from './mcpDoctor';
 import { clearSignIn, latestSignIn, onSignIn, type SignInEvent } from './signInEvents';
 import {
   MASKED_SECRET,
@@ -128,6 +129,14 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   private _connForce = false;
   private _presenceWatcher?: vscode.FileSystemWatcher;
   private _mcpWatcher?: vscode.FileSystemWatcher;
+  private _mcpOfficeBroken = false;
+  private _mcpMemoryBroken = false;
+  /** Last passive check start, so a failing doctor is not relaunched on every redraw. */
+  private _mcpAttemptAt = 0;
+  private _mcpCheckedRoot = '';
+  /** checkedAt of the newest doctor result applied to the cards. */
+  private _mcpResultAt = 0;
+  private readonly _extensionVersion: string;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -139,11 +148,19 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       this._context.workspaceState.get<ProviderId>(FALLBACK_PROVIDER_KEY) ?? 'opencode-cli';
     this._fallbackProviderEnabled =
       this._context.workspaceState.get<boolean>(FALLBACK_ENABLED_KEY) ?? false;
+    const version = this._context.extension?.packageJSON?.version;
+    this._extensionVersion = typeof version === 'string' ? version : '';
     this._context.subscriptions.push(
       onSignIn((event) => this._onSignInEvent(event)),
+      { dispose: onMcpDoctorResult((dir, summary) => this._applyMcpDoctor(dir, summary)) },
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         // A different first folder is a different office binding.
         this._ws = undefined;
+        this._mcpOfficeBroken = false;
+        this._mcpMemoryBroken = false;
+        this._mcpAttemptAt = 0;
+        this._mcpCheckedRoot = '';
+        this._mcpResultAt = 0;
         if (this._view) { this._startWatcher(); }
         this._refreshTasks();
         void this.refreshConnections(true);
@@ -745,6 +762,36 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     return this._connChain;
   }
 
+  /**
+   * Passive MCP check (reads files, starts no server). The sign-in cards gain
+   * "Check MCP setup" only when this reports that a server will not start.
+   * One attempt per minute per folder; a file change forgets that and asks again.
+   */
+  private _requestMcpCheck(root: string): void {
+    const now = Date.now();
+    if (this._mcpCheckedRoot === root && now - this._mcpAttemptAt < 60_000) { return; }
+    this._mcpCheckedRoot = root;
+    this._mcpAttemptAt = now;
+    void runMcpDoctor(root, {}, { extensionPath: this._extensionUri.fsPath })
+      .then((summary) => this._applyMcpDoctor(root, summary));
+  }
+
+  /** A finished check (passive, the command, or Repair) updates the card links. */
+  private _applyMcpDoctor(dir: string, summary: DoctorSummary): void {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!root || path.resolve(root) !== path.resolve(dir)) { return; }
+    // A passive answer that was already cached can finish after a newer full
+    // check. Its checkedAt is older, so it must not put the old flags back.
+    const at = summary.ok ? summary.checkedAt : (summary.checkedAt ?? 0);
+    if (at < this._mcpResultAt) { return; }
+    if (at > this._mcpResultAt) { this._mcpResultAt = at; }
+    const flags = mcpCardFlags(summary);
+    if (flags.office === this._mcpOfficeBroken && flags.memory === this._mcpMemoryBroken) { return; }
+    this._mcpOfficeBroken = flags.office;
+    this._mcpMemoryBroken = flags.memory;
+    void this.refreshConnections();
+  }
+
   private async _postConnections(): Promise<void> {
     const force = this._connForce;
     this._connForce = false;
@@ -761,12 +808,18 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     }
     this._office = office;
     this._memory = memory;
+    if (root && this._view) { this._requestMcpCheck(root); }
     this._noteBindingChanges(office, memory);
     this._armPresenceTimer(office);
     const payload = {
       command: 'connections',
-      officeHtml: renderOfficeCard(office, latestSignIn('office'), !!root),
-      memoryHtml: renderMemoryPanel(memory, latestSignIn('memory')),
+      officeHtml: renderOfficeCard(office, latestSignIn('office'), !!root, {
+        ...(this._extensionVersion ? { extensionVersion: this._extensionVersion } : {}),
+        mcpBroken: this._mcpOfficeBroken,
+      }),
+      memoryHtml: renderMemoryPanel(memory, latestSignIn('memory'), Date.now(), {
+        mcpBroken: this._mcpMemoryBroken,
+      }),
       memoryBadgeHtml: renderMemoryBadge(memory),
       memoryConnected: !!memory?.connected,
       memoryHasEntry: !!memory && (memory.connected || memory.off),
@@ -893,6 +946,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         this._view?.webview.postMessage({ command: 'syntheticmemResult', ok: true, removed: true });
       },
       refresh: () => this.refreshConnections(true),
+      checkMcp: () => vscode.commands.executeCommand('autodev.checkMcpSetup'),
       notify: (kind, text) => {
         if (kind === 'error') { void vscode.window.showErrorMessage(text); }
         else if (kind === 'warn') { void vscode.window.showWarningMessage(text); }
@@ -1076,7 +1130,12 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     this._settingsWatcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(root, '{.autodev/settings.json,.vscode/autodev.json}')
     );
-    const settingsNotify = () => { this._push(); void this.refreshConnections(); };
+    const settingsNotify = () => {
+      forgetMcpDoctor(root);
+      this._mcpAttemptAt = 0;
+      this._push();
+      void this.refreshConnections();
+    };
     this._settingsWatcher.onDidChange(settingsNotify);
     this._settingsWatcher.onDidCreate(settingsNotify);
     this._settingsWatcher.onDidDelete(settingsNotify);
@@ -1085,6 +1144,11 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     // (another window, a terminal `autodev start`, the AutoDev app) and the
     // MCP files `autodev mcp add syntheticmem` edits. Events only, no polling.
     const connectionsNotify = () => { void this.refreshConnections(); };
+    const mcpNotify = () => {
+      forgetMcpDoctor(root);
+      this._mcpAttemptAt = 0;
+      void this.refreshConnections();
+    };
     this._presenceWatcher?.dispose();
     this._presenceWatcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(root, '.autodev/ws-presence.lock')
@@ -1096,9 +1160,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     this._mcpWatcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(root, '{.mcp.json,.autodev/mcp-disabled.json}')
     );
-    this._mcpWatcher.onDidChange(connectionsNotify);
-    this._mcpWatcher.onDidCreate(connectionsNotify);
-    this._mcpWatcher.onDidDelete(connectionsNotify);
+    this._mcpWatcher.onDidChange(mcpNotify);
+    this._mcpWatcher.onDidCreate(mcpNotify);
+    this._mcpWatcher.onDidDelete(mcpNotify);
 
     // Fallback: check TODO.md mtime every 30 s and refresh if it changed
     // externally (e.g. edited in another editor or by a script). This catches
