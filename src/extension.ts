@@ -17,6 +17,8 @@ import { isOpenCodeHooksInstalled, installOpenCodeHooks } from 'autodev-cli/open
 import { saveSettings } from './settings';
 import { exportAgentBackup, importAgentBackup } from './agentBackup';
 import { registerConnectCommand } from './connectCommand';
+import { reapMcpDoctors } from './mcpDoctor';
+import { registerMcpDoctorCommand } from './mcpDoctorCommand';
 import { injectStoredTokens } from './oauthConnect';
 import { redactOAuthText } from './oauthClient';
 import { isAttachedRoot } from 'autodev-cli/core/attachedFolder';
@@ -216,6 +218,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // signed setup URL or a WebSocket URL. Registers autodev.connectOffice and
   // refreshes the sidebar (SERVER/status) on success.
   registerConnectCommand(context, { log, onConnected: () => sidebar.refresh() });
+  registerMcpDoctorCommand(context, { log });
 
   // Auto-start the task loop when a workspace was bound via the autodev CLI
   // (`--setup-url` / `--connect`) and `autoStartLoop: true` is set in
@@ -241,6 +244,7 @@ export function activate(context: vscode.ExtensionContext): void {
 export function deactivate(): void {
   // Close any persistent SDK servers / TUI processes so they don't linger
   // as orphaned processes after VS Code restarts or the extension reloads.
+  reapMcpDoctors();
   closeAllOpencodeSdkClients();
   closeAllClaudeTuiClients();
   closeAllCopilotSdkSessions();

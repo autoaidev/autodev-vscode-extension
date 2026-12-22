@@ -2,6 +2,26 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [Unreleased]
+
+### Added
+- **AutoDev: Check MCP setup.** Runs the bundled CLI's `autodev mcp doctor` for the open folder and shows the report in an MCP setup panel (and the AutoDev output channel). When the doctor marks a broken npx copy of AutoDev as repairable, **Repair** runs `autodev mcp doctor --repair` and nothing else. The Pixel Office and SyntheticMem cards show a **Check MCP setup** link when that check says a server will not start, or its connection timed out or failed.
+
+### Fixed
+- Doctor output (panel, output channel, headlines, and the MCP notification) redacts secrets with the CLI's shapes: env `*_API_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD`, JSON `apiKey` / `token`, `X-Api-Key` and `Bearer`, passwords in URLs, JWTs, and `agt_` / `pat_` / `msk_` / `sk-ant-` / `sk-` / `gh*` / `github_pat_` / `AIza` / `xox*` / `AKIA` / Stripe keys. A prefix only matches at a boundary, so `task-master-ai` and `desk-booking` stay intact, and `code: 1` is not a secret.
+- A passive check that fails waits a minute, then two, doubling up to 30 minutes, and a success starts that wait over. It is not retried on every redraw.
+- The bundled doctor runs in a child process (`mcpDoctorWorker`), including a full check, so it does not block the extension host. A JSON report that child has already printed is kept if the process stays alive, and the child is then stopped.
+- Resolving the CLI ignores relative `PATH` entries.
+- The MCP setup panel allows no local resources (`localResourceRoots: []`). Closing it disposes it; panels are not kept for the life of the extension.
+- The CLI version probe waits 10 seconds. A probe that still times out falls back to the bundled doctor.
+- The Repair prompt is shown once per finding. Check again does not open it a second time; the panel button still repairs.
+- A Claude `lastError` with no timestamp is not treated as a failure from today.
+- An AutoDev on PATH older than `mcp doctor` (it answers `unknown option '--json'` or `unknown command`) no longer fails the check. The bundled doctor runs instead, and that PATH CLI is not started again on every passive check.
+- Repair and Check again keep working while the Repair prompt is open. The prompt is modal and does not leave the panel busy.
+- Repair says when a broken copy was left in place because it is in use, instead of "Nothing needed deleting."
+- The Check MCP setup link stays off when the latest start already connected, and when the only warning is a project `MCP_TIMEOUT` hint.
+- The Pixel Office card shows the installed extension version (`v1.0.397` and a tooltip), so a window pinned to an older VSIX is visible without opening the marketplace.
+
 ## [1.0.397] — 2026-12-22
 
 ### Changed

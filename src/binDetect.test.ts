@@ -100,7 +100,26 @@ test('execExtensions: unix is just the bare name', () => {
   assert.deepEqual(execExtensions('linux', {}), ['']);
 });
 
-test('pathDirs: splits on ; for win32 and : for unix', () => {
-  assert.deepEqual(pathDirs({ platform: 'win32', env: { PATH: 'A;B;C' }, homedir: '', fileExists: () => false }), ['A', 'B', 'C']);
-  assert.deepEqual(pathDirs({ platform: 'linux', env: { PATH: 'A:B:C' }, homedir: '', fileExists: () => false }), ['A', 'B', 'C']);
+test('pathDirs: splits on ; for win32 and : for unix, and drops relative entries', () => {
+  assert.deepEqual(pathDirs({ platform: 'win32', env: { PATH: 'C:\\Windows;D:\\tools' }, homedir: '', fileExists: () => false }), ['C:\\Windows', 'D:\\tools']);
+  assert.deepEqual(pathDirs({ platform: 'linux', env: { PATH: '/usr/bin:/bin' }, homedir: '', fileExists: () => false }), ['/usr/bin', '/bin']);
+  assert.deepEqual(
+    pathDirs({ platform: 'linux', env: { PATH: '/usr/bin:.:./bin:bin:../lib:/bin' }, homedir: '', fileExists: () => false }),
+    ['/usr/bin', '/bin'],
+  );
+  assert.deepEqual(
+    pathDirs({ platform: 'win32', env: { PATH: 'C:\\Windows;.\\bin;tools;D:\\tools' }, homedir: '', fileExists: () => false }),
+    ['C:\\Windows', 'D:\\tools'],
+  );
+});
+
+test('detectBinPath ignores a relative PATH entry even when that file exists', () => {
+  const relative = 'bin/autodev';
+  const resolved = detectBinPath('autodev', {
+    platform: 'linux',
+    env: { PATH: '.:./bin:bin' },
+    homedir: '/home/user',
+    fileExists: (p) => p === relative || p.endsWith('/bin/autodev') && !p.startsWith('/'),
+  });
+  assert.equal(resolved, null);
 });

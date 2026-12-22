@@ -78,9 +78,30 @@ function statusChip(status: string, text: string): string {
   return `<span class="oc-status oc-${escHtml(status)}"><span class="oc-dot" aria-hidden="true"></span>${escHtml(text)}</span>`;
 }
 
-function officeHead(status: string, text: string): string {
+/** Shown on the card so a window pinned to an old VSIX is obvious without opening the marketplace. */
+export interface CardExtras {
+  extensionVersion?: string;
+  /** The passive MCP check found a server that will not start. */
+  mcpBroken?: boolean;
+}
+
+function versionMark(version: string | undefined): string {
+  if (!version) { return ''; }
+  const title = `AutoDev ${version} — installed extension version. An older number means this window is running a pinned install.`;
+  return `<span class="oc-ver" title="${escHtml(title)}">v${escHtml(version)}</span>`;
+}
+
+function mcpCheckButton(): string {
+  return button('checkMcpSetup', 'Check MCP setup', {
+    kind: 'link',
+    title: 'See why MCP failed to connect, and repair a broken AutoDev install',
+  });
+}
+
+function officeHead(status: string, text: string, version?: string): string {
   return `<button type="button" class="oc-head" data-oc-toggle aria-expanded="true" aria-controls="ocBody">`
     + `<span class="oc-title">Pixel Office</span>`
+    + versionMark(version)
     + statusChip(status, text)
     + `<span class="oc-chev" aria-hidden="true">&#9662;</span></button>`;
 }
@@ -90,7 +111,12 @@ function officeHead(status: string, text: string): string {
  * cancelled, failed). Empty when no folder is open: the Tasks list already
  * says "Open a folder".
  */
-export function renderOfficeCard(conn: OfficeConnection | undefined, signIn: SignInEvent | undefined, hasWorkspace = true): string {
+export function renderOfficeCard(
+  conn: OfficeConnection | undefined,
+  signIn: SignInEvent | undefined,
+  hasWorkspace = true,
+  extras: CardExtras = {},
+): string {
   if (!hasWorkspace || !conn) { return ''; }
   const event = signIn && signIn.target === 'office' ? signIn : undefined;
 
@@ -108,9 +134,10 @@ export function renderOfficeCard(conn: OfficeConnection | undefined, signIn: Sig
         })
         + button('signInOfficeCustom', 'Self-hosted…', { kind: 'link', title: 'Sign in to an office at another address' })
         + button('pasteOfficeInvite', 'Paste invite link', { kind: 'link' })
+        + (extras.mcpBroken ? mcpCheckButton() : '')
         + `</div>`;
     return `<div class="oc-card oc-state-none">`
-      + officeHead('none', 'Not connected')
+      + officeHead('none', 'Not connected', extras.extensionVersion)
       + `<div class="oc-body" id="ocBody">`
       + `<p class="oc-help">Optional. Run this agent from a shared office you watch in the browser. Sign in opens app.pixeloffice.org.</p>`
       + problem
@@ -157,12 +184,13 @@ export function renderOfficeCard(conn: OfficeConnection | undefined, signIn: Sig
         ? button('retrySignIn', 'Try again', { mode: failed.mode })
         : button('switchOffice', 'Switch office', { title: 'Sign in again, or connect to another office' }));
     }
+    if (extras.mcpBroken) { parts.push(mcpCheckButton()); }
     if (conn.canDisconnect) { parts.push(button('disconnectOffice', 'Disconnect', { kind: 'danger-link' })); }
     actions = parts.length ? `<div class="oc-actions">${parts.join('')}</div>` : '';
   }
 
   return `<div class="oc-card oc-state-${escHtml(conn.status)}">`
-    + officeHead(conn.status, conn.statusLabel)
+    + officeHead(conn.status, conn.statusLabel, extras.extensionVersion)
     + `<div class="oc-body" id="ocBody">`
     + `<p class="oc-lead">${lead}</p>`
     + rows
@@ -207,7 +235,12 @@ export function renderMemoryBadge(conn: MemoryConnection | undefined): string {
  * SyntheticMem connection panel (top of the accordion body). When connected
  * the paste-a-key form below is hidden behind "Use a different key".
  */
-export function renderMemoryPanel(conn: MemoryConnection | undefined, signIn: SignInEvent | undefined, now: number = Date.now()): string {
+export function renderMemoryPanel(
+  conn: MemoryConnection | undefined,
+  signIn: SignInEvent | undefined,
+  now: number = Date.now(),
+  extras: CardExtras = {},
+): string {
   if (!conn) { return ''; }
   const event = signIn && signIn.target === 'memory' ? signIn : undefined;
   const failed = problemOf(event);
@@ -238,6 +271,7 @@ export function renderMemoryPanel(conn: MemoryConnection | undefined, signIn: Si
         parts.push(button(failed ? 'retrySignIn' : 'signInMemory', failed ? 'Try again' : 'Sign in to keep memories', { kind: 'primary', mode: 'memory' }));
       }
       parts.push(button('toggleMemoryKeyForm', 'Use a different key', { kind: 'link' }));
+      if (extras.mcpBroken) { parts.push(mcpCheckButton()); }
       parts.push(button('disconnectMemory', 'Disconnect', { kind: 'danger-link' }));
     }
     const actions = pending ? parts.join('') : `<div class="oc-actions">${parts.join('')}</div>`;
@@ -248,13 +282,18 @@ export function renderMemoryPanel(conn: MemoryConnection | undefined, signIn: Si
   }
 
   if (conn.off) {
+    const actions = pending
+      ? pendingRow(pending)
+      : `<div class="oc-actions">`
+        + button('turnOnMemory', 'Turn on', { kind: 'primary' })
+        + button('signInMemory', 'Sign in instead', { kind: 'link' })
+        + (extras.mcpBroken ? mcpCheckButton() : '')
+        + `</div>`;
     return `<div class="oc-mem oc-mem-off">`
       + `<p class="oc-help">SyntheticMem is off for this folder. Your key is still saved.</p>`
       + problem
-      + `<div class="oc-actions">`
-      + button('turnOnMemory', 'Turn on', { kind: 'primary' })
-      + button('signInMemory', 'Sign in instead', { kind: 'link' })
-      + `</div></div>`;
+      + actions
+      + `</div>`;
   }
 
   const actions = pending
@@ -265,6 +304,7 @@ export function renderMemoryPanel(conn: MemoryConnection | undefined, signIn: Si
         mode: 'memory',
         title: 'Opens syntheticmem.com in your browser',
       })
+      + (extras.mcpBroken ? mcpCheckButton() : '')
       + `</div>`;
   return `<div class="oc-mem oc-mem-none">`
     + `<p class="oc-help">Sign in to give this agent permanent memory. Sign in opens syntheticmem.com.</p>`
@@ -290,6 +330,7 @@ export const connectionCardsCss = `
 .oc-head:focus-visible,.oc-btn:focus-visible,.oc-link:focus-visible{outline:1px solid var(--vscode-focusBorder);outline-offset:1px}
 .oc-head:focus-visible{outline-offset:-1px}
 .oc-title{flex:1;min-width:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.oc-ver{flex-shrink:0;font-size:10px;font-weight:500;color:var(--vscode-descriptionForeground)}
 .oc-status{display:inline-flex;align-items:center;gap:5px;flex-shrink:0;font-size:11px;font-weight:600;color:var(--vscode-descriptionForeground)}
 .oc-dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex-shrink:0;background:currentColor}
 .oc-status.oc-online{color:var(--oc-ok)}

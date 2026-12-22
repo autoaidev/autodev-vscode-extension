@@ -73,15 +73,21 @@ export function knownBinDirs(d: BinDetectDeps): string[] {
   return dirs;
 }
 
-/** PATH directories, split with the platform's delimiter (`;` on Windows). */
+/**
+ * PATH directories, split with the platform's delimiter (`;` on Windows).
+ * Relative entries (`.`, `./bin`, `bin`) are dropped. A relative entry is
+ * resolved against the extension host's cwd, which is not the user's shell
+ * cwd, so it must not win over a real install.
+ */
 export function pathDirs(d: BinDetectDeps): string[] {
   // Windows env var casing is unpredictable; check the usual spellings.
   const raw = d.env.PATH ?? d.env.Path ?? (d.env as Record<string, string | undefined>)['path'] ?? '';
   const delim = d.platform === 'win32' ? ';' : ':';
+  const P = d.platform === 'win32' ? path.win32 : path.posix;
   return raw
     .split(delim)
     .map(s => s.trim().replace(/^"(.*)"$/, '$1'))
-    .filter(Boolean);
+    .filter(s => s.length > 0 && P.isAbsolute(s));
 }
 
 /**

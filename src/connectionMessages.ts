@@ -40,6 +40,8 @@ export interface ConnectionDeps {
   afterMemoryRemoved(): PromiseLike<unknown>;
   /** Re-render both cards (always posts, so an optimistic spinner clears). */
   refresh(): PromiseLike<unknown>;
+  /** Open the MCP doctor panel (`AutoDev: Check MCP setup`). */
+  checkMcp(): PromiseLike<unknown>;
   notify(kind: 'info' | 'warn' | 'error', text: string): void;
 }
 
@@ -58,6 +60,7 @@ export const CONNECTION_COMMANDS: ReadonlySet<string> = new Set([
   'disconnectMemory',
   'disableSyntheticmem',
   'connectionsReady',
+  'checkMcpSetup',
 ]);
 
 const MODES: readonly SignInMode[] = ['office', 'office-custom', 'paste', 'memory'];
@@ -255,6 +258,13 @@ export async function handleConnectionMessage(msg: unknown, deps: ConnectionDeps
       case 'disconnectMemory':
       case 'disableSyntheticmem': await disconnectMemoryFlow(deps); break;
       case 'connectionsReady': break;
+      case 'checkMcpSetup':
+        try { await deps.checkMcp(); }
+        catch (err) {
+          const message = err instanceof Error ? redactOAuthText(err.message) : 'The MCP check failed.';
+          deps.notify('error', `AutoDev: ${message}`);
+        }
+        break;
     }
   } finally {
     await deps.refresh();
