@@ -131,9 +131,6 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   private _mcpWatcher?: vscode.FileSystemWatcher;
   private _mcpOfficeBroken = false;
   private _mcpMemoryBroken = false;
-  /** Last passive check start, so a failing doctor is not relaunched on every redraw. */
-  private _mcpAttemptAt = 0;
-  private _mcpCheckedRoot = '';
   /** checkedAt of the newest doctor result applied to the cards. */
   private _mcpResultAt = 0;
   private readonly _extensionVersion: string;
@@ -158,8 +155,6 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         this._ws = undefined;
         this._mcpOfficeBroken = false;
         this._mcpMemoryBroken = false;
-        this._mcpAttemptAt = 0;
-        this._mcpCheckedRoot = '';
         this._mcpResultAt = 0;
         if (this._view) { this._startWatcher(); }
         this._refreshTasks();
@@ -765,13 +760,11 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   /**
    * Passive MCP check (reads files, starts no server). The sign-in cards gain
    * "Check MCP setup" when a server will not start, or its connection timed out or failed.
-   * One attempt per minute per folder; a file change forgets that and asks again.
+   * A good answer is reused for 30 minutes. A failure waits a minute, then two,
+   * doubling up to 30 minutes, and a success starts that wait over. Calling
+   * this on every redraw hits that cache; it does not start another process.
    */
   private _requestMcpCheck(root: string): void {
-    const now = Date.now();
-    if (this._mcpCheckedRoot === root && now - this._mcpAttemptAt < 60_000) { return; }
-    this._mcpCheckedRoot = root;
-    this._mcpAttemptAt = now;
     void runMcpDoctor(root, {}, { extensionPath: this._extensionUri.fsPath })
       .then((summary) => this._applyMcpDoctor(root, summary));
   }
@@ -1132,7 +1125,6 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     );
     const settingsNotify = () => {
       forgetMcpDoctor(root);
-      this._mcpAttemptAt = 0;
       this._push();
       void this.refreshConnections();
     };
@@ -1146,7 +1138,6 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     const connectionsNotify = () => { void this.refreshConnections(); };
     const mcpNotify = () => {
       forgetMcpDoctor(root);
-      this._mcpAttemptAt = 0;
       void this.refreshConnections();
     };
     this._presenceWatcher?.dispose();

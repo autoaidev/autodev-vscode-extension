@@ -3,16 +3,20 @@
 // doctor, owns the timeout, and reuses an answer until the folder's MCP files
 // change or the user asks again. The panel offers Repair only for a repairable
 // finding and never turns a shell string from the report into a button.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import {
+  CLI_VERSION_PROBE_MS,
   DOCTOR_TTL_MS,
+  MCP_BACKOFF_BASE_MS,
+  MCP_BACKOFF_MAX_MS,
   MCP_DOCTOR_MIN_VERSION,
   acceptPanelCommand,
+  bundledDoctorWorker,
   codeSpans,
   doctorView,
   forgetMcpDoctor,
@@ -22,6 +26,8 @@ import {
   offerRepair,
   onMcpDoctorResult,
   reapMcpDoctors,
+  repairPromptDecision,
+  repairPromptKey,
   repairedNote,
   renderMcpDoctorBody,
   resetMcpDoctorForTests,
@@ -422,19 +428,27 @@ test('view and panel: Repair is one button, shell commands stay text, secrets an
 });
 
 const KEY_BODY = '0123456789abcdef';
+/** Long enough for the CLI's 20- and 25-character prefix minimums. Built from fragments. */
+const LONG_BODY = KEY_BODY + KEY_BODY + 'wxyz1234';
 /** Fake keys, built from fragments so the source never holds a whole credential. */
 const SECRET_SHAPES = [
   'agt_' + KEY_BODY,
   'pat_' + KEY_BODY,
   'msk_' + KEY_BODY + KEY_BODY,
   'msk_' + 'ab.cd-' + KEY_BODY,
-  'sk-' + KEY_BODY,
-  'ghp_' + KEY_BODY,
-  'gho_' + KEY_BODY,
-  'ghs_' + KEY_BODY,
-  'ghu_' + KEY_BODY,
-  'ghr_' + KEY_BODY,
-  'github_pat_' + KEY_BODY,
+  'sk-ant-' + LONG_BODY,
+  'sk-' + LONG_BODY,
+  'ghp_' + LONG_BODY,
+  'gho_' + LONG_BODY,
+  'ghs_' + LONG_BODY,
+  'ghu_' + LONG_BODY,
+  'ghr_' + LONG_BODY,
+  'github_pat_' + LONG_BODY,
+  'AIza' + LONG_BODY,
+  'xoxb-' + '1-' + LONG_BODY,
+  'AKIA' + 'ABCDEFGHIJKLMNOP',
+  'sk_live_' + LONG_BODY,
+  'pk_test_' + LONG_BODY,
 ];
 
 test('one redactor covers every secret shape on the panel, the channel, and the headline', () => {
@@ -452,7 +466,12 @@ test('one redactor covers every secret shape on the panel, the channel, and the 
   assert.equal(scrubDoctorText('package sk-learn.'), 'package sk-learn.');
   assert.equal(scrubDoctorText('see sk-learn, please'), 'see sk-learn, please');
   assert.equal(scrubDoctorText('sk-learn_ and sk-learn-'), 'sk-learn_ and sk-learn-');
-  assert.equal(scrubDoctorText('sk-abcdef.').includes('abcdef'), false);
+  assert.equal(scrubDoctorText('sk-abcdef.'), 'sk-abcdef.');
+  for (const name of ['task-master-ai', 'desk-booking', 'disk-cleanup', 'risk-manager', 'desk-REDACTED']) {
+    assert.equal(scrubDoctorText(`npx's copy of ${name} is missing node_modules/${name}/package.json`), `npx's copy of ${name} is missing node_modules/${name}/package.json`, name);
+  }
+  assert.equal(scrubDoctorText('exit code: 1'), 'exit code: 1');
+  assert.equal(scrubDoctorText('{"code": 1}'), '{"code": 1}');
 
   const leaked = summarizeDoctorReport({ error: blob });
   assert.equal(leaked.ok, false);
@@ -756,4 +775,207 @@ test('a finished check notifies the sidebar once', async () => {
   await runMcpDoctor(dir, { force: true }, deps(fakeExec([{ stdout: JSON.stringify(OK_REPORT) }], [])));
   await runMcpDoctor(dir, {}, deps(fakeExec([], [])));
   assert.equal(seen.length, 1);
+});
+
+test('ordinary names, rm paths, and code: 1 stay; each secret shape is masked', () => {
+  const jwt = 'eyJ' + 'h'.repeat(12) + '.eyJ' + 'i'.repeat(12) + '.' + 'j'.repeat(12);
+  const env = `FOO_API_KEY=${LONG_BODY} BAR_TOKEN=${LONG_BODY} Z_SECRET=${LONG_BODY} DB_PASSWORD=${LONG_BODY}`;
+  const json = `{"apiKey":"${LONG_BODY}","token":"${LONG_BODY}","password":"pw-${LONG_BODY}"}`;
+  const header = `X-Api-Key: ${LONG_BODY}\nAuthorization: Bearer ${LONG_BODY}`;
+  const url = `https://alice:${LONG_BODY}@example.com/desk-booking`;
+  const rm = "rm -rf '/home/dev/desk-booking/task-master-ai'";
+  const rmSecret = `rm -rf '/tmp/desk-booking/${'sk-' + LONG_BODY}'`;
+  const blob = [env, json, header, url, jwt, rm, rmSecret].join('\n');
+  const out = scrubDoctorText(blob);
+  for (const secret of [LONG_BODY, jwt, 'pw-' + LONG_BODY]) {
+    assert.equal(out.includes(secret), false, secret.slice(0, 12));
+  }
+  assert.match(out, /FOO_API_KEY=REDACTED/);
+  assert.match(out, /"apiKey":"REDACTED"/);
+  assert.match(out, /"token":"REDACTED"/);
+  assert.match(out, /X-Api-Key: REDACTED/);
+  assert.match(out, /Bearer REDACTED_BEARER/);
+  assert.match(out, /https:\/\/alice:\*\*\*@example.com\/desk-booking/);
+  assert.match(out, /eyJ\.REDACTED\.JWT/);
+  assert.match(out, /rm -rf '\/home\/dev\/desk-booking\/task-master-ai'/);
+  assert.match(out, /rm -rf '\/tmp\/desk-booking\//);
+  assert.equal(out.includes('sk-' + LONG_BODY), false);
+  assert.equal(scrubDoctorText('code: 1'), 'code: 1');
+});
+
+test('a stale lastError with no lastAt is not a recent connection failure', () => {
+  const now = Date.parse('2026-12-22T12:00:00Z');
+  const stale = summarizeDoctorReport({
+    status: 'warn',
+    entries: [{
+      name: 'pixel-office-alice',
+      findings: [],
+      claude: { last: 'unknown', timeouts: 0, lastError: 'connect failed years ago' },
+    }],
+  }, now);
+  assert.equal(stale.ok && stale.connections?.[0].failed, true);
+  assert.deepEqual(mcpCardFlags(stale), { office: false, memory: false });
+});
+
+test('passive failures back off, double, cap, and reset after a success', async () => {
+  assert.equal(MCP_BACKOFF_BASE_MS, 60_000);
+  assert.equal(MCP_BACKOFF_MAX_MS, 30 * 60_000);
+  let clock = 5_000_000;
+  const calls: Call[] = [];
+  const boom = { stderr: 'boom\n', err: Object.assign(new Error('x'), { code: 1 }) };
+  const exec = fakeExec([
+    boom, boom, { stdout: JSON.stringify(OK_REPORT) }, boom, boom,
+  ], calls);
+  const d = deps(exec, { now: () => clock });
+  assert.equal((await runMcpDoctor(dir, {}, d)).ok, false);
+  clock += MCP_BACKOFF_BASE_MS - 1;
+  await runMcpDoctor(dir, {}, d);
+  assert.equal(calls.length, 1, 'the first failure is held for a minute');
+  clock += 2;
+  assert.equal((await runMcpDoctor(dir, {}, d)).ok, false);
+  assert.equal(calls.length, 2);
+  clock += MCP_BACKOFF_BASE_MS * 2 - 1;
+  await runMcpDoctor(dir, {}, d);
+  assert.equal(calls.length, 2, 'the second failure doubles the wait');
+  clock += 2;
+  assert.equal((await runMcpDoctor(dir, {}, d)).ok, true);
+  assert.equal(calls.length, 3);
+  clock += DOCTOR_TTL_MS + 1;
+  assert.equal((await runMcpDoctor(dir, {}, d)).ok, false);
+  clock += MCP_BACKOFF_BASE_MS - 1;
+  await runMcpDoctor(dir, {}, d);
+  assert.equal(calls.length, 4, 'a success starts the wait over at one minute');
+  forgetMcpDoctor(dir);
+  await runMcpDoctor(dir, {}, d);
+  assert.equal(calls.length, 5, 'a file change forgets the backoff and checks again');
+});
+
+test('passive backoff stops doubling at 30 minutes', async () => {
+  let clock = 1_000_000;
+  const calls: Call[] = [];
+  const boom = { stderr: 'boom\n', err: Object.assign(new Error('x'), { code: 1 }) };
+  const exec = fakeExec(Array.from({ length: 12 }, () => boom), calls);
+  const d = deps(exec, { now: () => clock });
+  let hold = 0;
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await runMcpDoctor(dir, {}, d)).ok, false);
+    const next = hold === 0 ? MCP_BACKOFF_BASE_MS : Math.min(hold * 2, MCP_BACKOFF_MAX_MS);
+    clock += next - 1;
+    const before = calls.length;
+    await runMcpDoctor(dir, {}, d);
+    assert.equal(calls.length, before, `still held at step ${i}`);
+    clock += 2;
+    hold = next;
+  }
+  assert.equal(hold, MCP_BACKOFF_MAX_MS);
+  assert.equal(calls.length, 8);
+});
+
+test('version probe waits 10s and a timeout still falls back to the bundled doctor', async () => {
+  assert.equal(CLI_VERSION_PROBE_MS, 10_000);
+  const calls: Call[] = [];
+  let runs = 0;
+  const summary = await runMcpDoctor(dir, { force: true }, deps(fakeExec([
+    { hang: true },
+    { stderr: "error: unknown command 'doctor'\n", err: Object.assign(new Error('old'), { code: 1 }) },
+  ], calls), {
+    resolve: () => ({ cmd: '/usr/bin/autodev', prefix: [], via: 'path' as const }),
+    inProcessFallback: true,
+    inProcess: async () => { runs += 1; return OK_REPORT; },
+    statMtime: () => 11,
+    versionProbeMs: 40,
+  }));
+  assert.equal(summary.ok && summary.status, 'ok');
+  assert.equal(runs, 1, 'a version probe that times out still falls back');
+  assert.equal(calls[0].args[0], '--version');
+  assert.ok(calls.some((call) => call.args.includes('doctor')));
+});
+
+test('the bundled full check runs in a child process, not in this one', async () => {
+  const script = join(dir, 'doctor-worker.js');
+  const pidFile = join(dir, 'child.pid');
+  writeFileSync(script, `
+    const req = JSON.parse(process.argv[2]);
+    if (!req.full) { process.stdout.write(JSON.stringify({ error: 'not a full check' })); process.exit(0); }
+    require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    process.stdout.write(JSON.stringify({ status: 'ok', entries: [{ name: 'task-master-ai', findings: [] }] }));
+  `);
+  const calls: Call[] = [];
+  const summary = await runMcpDoctor(dir, { full: true, force: true }, deps(fakeExec([], calls), {
+    resolve: () => null,
+    inProcessFallback: true,
+    workerPath: script,
+  }));
+  assert.equal(calls.length, 0, 'no CLI was spawned');
+  assert.equal(summary.ok && summary.checked, 1);
+  assert.equal(summary.ok && summary.problems.length, 0);
+  const childPid = Number(readFileSync(pidFile, 'utf8'));
+  assert.notEqual(childPid, process.pid);
+  assert.equal(bundledDoctorWorker({
+    extensionPath: dir,
+    fileExists: (p) => p === join(dir, 'out', 'mcpDoctorWorker.bundle.js'),
+  }), join(dir, 'out', 'mcpDoctorWorker.bundle.js'));
+});
+
+test('a child that prints the report and then hangs is stopped, and the report is kept', async () => {
+  const script = join(dir, 'doctor-print-hang.js');
+  const pidFile = join(dir, 'print-hang.pid');
+  writeFileSync(script, `
+    require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    process.stdout.write(JSON.stringify({ status: 'ok', entries: [{ name: 'task-master-ai', findings: [] }] }));
+    setInterval(() => {}, 1000);
+  `);
+  const pending = runMcpDoctor(dir, { full: true, force: true }, deps(fakeExec([], []), {
+    resolve: () => null,
+    inProcessFallback: true,
+    workerPath: script,
+    timeoutMs: 2_000,
+  }));
+  try {
+    const summary = await pending;
+    assert.equal(summary.ok && summary.status, 'ok');
+    assert.equal(summary.ok && summary.checked, 1);
+    assert.equal(summary.ok && summary.problems.length, 0);
+    const childPid = Number(readFileSync(pidFile, 'utf8'));
+    assert.notEqual(childPid, process.pid);
+    assert.ok(killed.includes(childPid));
+  } finally {
+    for (const pid of killed) {
+      if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
+    }
+  }
+});
+
+test('a hung bundled check is killed, and the repair modal is once per finding', async () => {
+  const script = join(dir, 'doctor-hang.js');
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  const pending = runMcpDoctor(dir, { full: true, force: true }, deps(fakeExec([], []), {
+    resolve: () => null,
+    inProcessFallback: true,
+    workerPath: script,
+    timeoutMs: 80,
+  }));
+  try {
+    const summary = await pending;
+    assert.equal(summary.ok, false);
+    if (!summary.ok) { assert.match(summary.error, /took too long/); }
+    assert.ok(killed.length >= 1);
+  } finally {
+    for (const pid of killed) {
+      if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
+    }
+  }
+
+  const repairable = summarizeDoctorReport(REPORT, 1);
+  const first = repairPromptDecision('', '/work', repairable);
+  assert.equal(first.prompt, true);
+  assert.equal(repairPromptKey('/work', repairable), first.key);
+  assert.notEqual(repairPromptKey('/other', repairable), first.key);
+  const again = repairPromptDecision(first.key, '/work', repairable);
+  assert.equal(again.prompt, false, 'Check again does not open the modal for the same finding');
+  assert.equal(again.key, first.key);
+  const fixed = repairPromptDecision(first.key, '/work', summarizeDoctorReport(OK_REPORT, 2));
+  assert.equal(fixed.prompt, false);
+  assert.equal(fixed.key, '');
+  assert.equal(repairPromptDecision('', '/work', repairable).prompt, true);
 });

@@ -14,6 +14,7 @@ import {
   formatDoctorText,
   mcpDoctorPanelHtml,
   offerRepair,
+  repairPromptDecision,
   repairedNote,
   runMcpDoctor,
   type DoctorPanelState,
@@ -41,6 +42,8 @@ class McpDoctorPanel {
   private note = '';
   private phase: DoctorPanelState['phase'] = 'ready';
   private busy = false;
+  /** Repair modal already shown for this folder and these findings. */
+  private offeredRepairKey = '';
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -82,11 +85,18 @@ class McpDoctorPanel {
       'autodev.mcpDoctor',
       'MCP setup',
       vscode.ViewColumn.Beside,
-      { enableScripts: true, retainContextWhenHidden: true },
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] },
     );
     this.panel = panel;
-    panel.onDidDispose(() => { if (this.panel === panel) { this.panel = undefined; } });
-    panel.webview.onDidReceiveMessage((msg: unknown) => {
+    // Not pushed onto context.subscriptions: each panel is disposed when it
+    // closes, and the one still open is disposed with this controller.
+    const listeners: vscode.Disposable[] = [];
+    listeners.push(panel.onDidDispose(() => {
+      if (this.panel === panel) { this.panel = undefined; }
+      const owned = listeners.splice(0, listeners.length);
+      for (const listener of owned) { listener.dispose(); }
+    }));
+    listeners.push(panel.webview.onDidReceiveMessage((msg: unknown) => {
       const command = msg && typeof msg === 'object' && 'command' in msg
         ? (msg as { command?: unknown }).command
         : undefined;
@@ -95,8 +105,7 @@ class McpDoctorPanel {
       const action = acceptPanelCommand(command, this.summary);
       if (action === 'repair') { void this.repair(); }
       else if (action === 'recheck') { void this.check(true); }
-    });
-    this.context.subscriptions.push(panel);
+    }));
   }
 
   private state(): DoctorPanelState {
@@ -145,6 +154,10 @@ class McpDoctorPanel {
     // settling, which left Repair and Check again doing nothing. While the
     // dialog is open the panel buttons still run; offerRepair checks `busy`
     // again when it closes so the two cannot both repair.
+    // Check again and the card link must not open the modal for the same finding.
+    const decision = repairPromptDecision(this.offeredRepairKey, root, summary);
+    this.offeredRepairKey = decision.key;
+    if (!decision.prompt) { return; }
     await offerRepair({
       summary,
       ask: (headline, options) => Promise.resolve(vscode.window.showWarningMessage(headline, options, 'Repair')),

@@ -146,7 +146,7 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./ && node ./scripts/copy-cli-media.js && esbuild ./out/extension.js --bundle --platform=node --target=node20 --external:vscode --external:node-pty --outfile=./out/extension.bundle.js --format=cjs --minify --conditions=import",
+    "compile": "tsc -p ./ && node ./scripts/copy-cli-media.js && esbuild ./out/extension.js --bundle --platform=node --target=node20 --external:vscode --external:node-pty --outfile=./out/extension.bundle.js --format=cjs --minify --conditions=import && esbuild ./out/mcpDoctorWorker.js --bundle --platform=node --target=node20 --outfile=./out/mcpDoctorWorker.bundle.js --format=cjs --minify --conditions=import",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src",
     "test": "node --import ./scripts/register-ts-resolve.mjs --test \"src/**/*.test.ts\"",

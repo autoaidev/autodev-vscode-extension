@@ -13,12 +13,13 @@
 //      (1.10.21+). An older PATH CLI is not spawned. One that answers
 //      "unknown option" or "unknown command" is remembered for that path
 //      and version, so the passive check does not start it again.
-//   4. the bundled `autodev-cli/mcp-doctor` module in this process, when no
-//      usable CLI file was chosen
+//   4. the bundled `autodev-cli/mcp-doctor` module, in a child process
+//      (`mcpDoctorWorker`), when no usable CLI file was chosen. That module
+//      is never called on the extension host's main thread.
 //
-// The doctor runs in a child when a CLI file exists, so its probes are not
-// the extension host's. This module owns the timeout and kills that child
-// (the CLI reaps its own probes on SIGTERM). `--repair` is the only command
+// The doctor runs in a child either way, so its probes are not the extension
+// host's. This module owns the timeout and kills that child (the CLI reaps
+// its own probes on SIGTERM). `--repair` is the only command
 // the Repair button runs. A shell string in the report is shown, never run.
 // Nothing secret is kept: the CLI masks its report, and every string we show
 // from a failure is scrubbed again.
@@ -26,15 +27,10 @@
 // vscode-free. node --test drives it with a mocked CLI.
 // ---------------------------------------------------------------------------
 
-import { execFile as nodeExecFile, type ChildProcess } from 'child_process';
+import { execFile as nodeExecFile, spawn, type ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import {
-  killMcpDoctorProbes,
-  repairMcpDoctor,
-  runMcpDoctor as runBundledMcpDoctor,
-} from 'autodev-cli/mcp-doctor';
 import { detectBinPath } from './binDetect';
 import { redactSecrets } from './redactSecrets';
 
@@ -103,12 +99,17 @@ export interface DoctorDeps {
   /** Where `mcp doctor` is. Default: resolveAutodevCli against this process. */
   resolve?: () => ResolvedCli | null;
   /**
-   * Bundled library, used when no CLI file exists or the file has no doctor.
-   * Default: `autodev-cli/mcp-doctor` in-process.
+   * Bundled-library stand-in for tests. Production leaves this unset and
+   * spawns `mcpDoctorWorker` so the check is not on the extension host.
    */
   inProcess?: (dir: string, opts: { full: boolean; repair: boolean }) => Promise<unknown>;
   /** Skip the bundled library (tests that only exercise the child process). */
   inProcessFallback?: boolean;
+  /**
+   * Script that runs the bundled doctor off the extension host.
+   * Default: `out/mcpDoctorWorker.bundle.js` next to the extension.
+   */
+  workerPath?: string;
   now?: () => number;
   /** How long to wait for the CLI. Default: 90s passive, 180s for a full check or a repair. */
   timeoutMs?: number;
@@ -116,6 +117,8 @@ export interface DoctorDeps {
   extensionPath?: string;
   /** mtime of a PATH CLI, so "no doctor" is cached per path and version. */
   statMtime?: (p: string) => number;
+  /** `autodev --version` limit. Default: {@link CLI_VERSION_PROBE_MS}. */
+  versionProbeMs?: number;
   platform?: NodeJS.Platform;
   homedir?: string;
   env?: NodeJS.ProcessEnv;
@@ -255,9 +258,10 @@ function stampMs(iso: string | undefined): number | undefined {
 }
 
 function isRecentStamp(iso: string | undefined, now: number): boolean {
-  if (!iso) { return true; }
+  // No stamp: a leftover `lastError` must not count as a failure from today.
+  if (!iso) { return false; }
   const at = stampMs(iso);
-  if (at === undefined) { return true; }
+  if (at === undefined) { return false; }
   return now - at <= CONNECT_RECENT_MS;
 }
 
@@ -403,6 +407,33 @@ export function repairDialogOptions(): { modal: true } {
 }
 
 /**
+ * Identity of the repairable findings. The modal is shown once per identity:
+ * Check again, and the card link, do not open it a second time for the same
+ * break. A different folder or a different finding does.
+ */
+export function repairPromptKey(workspace: string, summary: DoctorSummary): string | null {
+  if (!summary.ok || !summary.repairable) { return null; }
+  const parts = summary.problems
+    .filter((problem) => problem.repairable)
+    .map((problem) => `${problem.server ?? ''}|${problem.reason}|${problem.command ?? ''}`)
+    .sort();
+  if (!parts.length) { return null; }
+  return `${workspace}\n${parts.join('\n')}`;
+}
+
+/** Whether this check should open the modal, and the key to remember if it does. */
+export function repairPromptDecision(
+  previousKey: string,
+  workspace: string,
+  summary: DoctorSummary,
+): { prompt: boolean; key: string } {
+  const key = repairPromptKey(workspace, summary) ?? '';
+  if (!key) { return { prompt: false, key: '' }; }
+  if (key === previousKey) { return { prompt: false, key }; }
+  return { prompt: true, key };
+}
+
+/**
  * Ask whether to repair. Does not take a busy lock: the panel must keep
  * accepting Check again and Repair while this dialog is open, and re-check
  * `busy` when it closes so a click during the dialog is not started twice.
@@ -471,8 +502,16 @@ export function formatDoctorText(summary: DoctorSummary, workspace: string): str
 
 /** How long a passive answer is reused. An explicit check passes `force`. */
 export const DOCTOR_TTL_MS = 30 * 60_000;
+/** First wait after a passive check fails. Each further failure doubles it. */
+export const MCP_BACKOFF_BASE_MS = 60_000;
+/** Cap for that wait. A success starts the sequence over. */
+export const MCP_BACKOFF_MAX_MS = 30 * 60_000;
+/** `autodev --version` under load took 3.3–6s. 3s started the old CLI anyway. */
+export const CLI_VERSION_PROBE_MS = 10_000;
 
-const cache = new Map<string, { at: number; p: Promise<DoctorSummary> }>();
+const cache = new Map<string, { at: number; holdMs: number; p: Promise<DoctorSummary> }>();
+/** Passive-failure wait for a folder. Cleared on success and on forget. */
+const passiveBackoff = new Map<string, number>();
 const lastRun = new Map<string, Promise<unknown>>();
 /** PATH CLI path → version and whether `mcp doctor` is missing. Keyed with mtime so an upgrade is noticed. */
 const pathCliFacts = new Map<string, { mtimeMs: number; version?: string; noDoctor: boolean }>();
@@ -497,9 +536,18 @@ function notify(dir: string, summary: DoctorSummary): void {
 export function forgetMcpDoctor(dir: string): void {
   let resolved = dir;
   try { resolved = path.resolve(dir); } catch { /* keep the raw key */ }
+  passiveBackoff.delete(resolved);
   for (const key of [...cache.keys()]) {
     if (key.slice(2) === resolved) { cache.delete(key); }
   }
+}
+
+/** Next passive-failure hold. The first failure waits {@link MCP_BACKOFF_BASE_MS}. */
+function noteBackoff(dir: string): number {
+  const prev = passiveBackoff.get(dir);
+  const delay = prev === undefined ? MCP_BACKOFF_BASE_MS : Math.min(prev * 2, MCP_BACKOFF_MAX_MS);
+  passiveBackoff.set(dir, delay);
+  return delay;
 }
 
 /** Kill every doctor this module started. Called when the extension deactivates. */
@@ -507,12 +555,12 @@ export function reapMcpDoctors(): void {
   for (const [, stop] of [...running]) {
     try { stop(); } catch { /* best effort */ }
   }
-  try { killMcpDoctorProbes(); } catch { /* best effort */ }
 }
 
 /** Test isolation. Does not belong on the command path. */
 export function resetMcpDoctorForTests(): void {
   cache.clear();
+  passiveBackoff.clear();
   lastRun.clear();
   behind.clear();
   pathCliFacts.clear();
@@ -607,22 +655,106 @@ function defaultResolve(deps: DoctorDeps): ResolvedCli | null {
   });
 }
 
-async function defaultInProcess(dir: string, opts: { full: boolean; repair: boolean }): Promise<unknown> {
-  const deep = opts.full || opts.repair;
-  const libraryOpts = {
-    deadlineMs: deep ? 120_000 : 60_000,
-    versionProbe: deep,
-    probeThirdParty: false,
-    ...(deep ? { timeoutMs: 30_000 } : {}),
-  };
-  try {
-    // Static import: esbuild inlines this into extension.bundle.js. A dynamic
-    // import() would look the package up at runtime, and a VSIX does not ship it.
-    return opts.repair ? await repairMcpDoctor(dir, libraryOpts) : await runBundledMcpDoctor(dir, libraryOpts);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { error: scrubDoctorText(message).slice(0, 300) };
+function moduleDir(): string | undefined {
+  try { return typeof __dirname === 'string' ? __dirname : undefined; } catch { return undefined; }
+}
+
+/** The bundled doctor script: the VSIX bundle, else the tsc output beside this file. */
+export function bundledDoctorWorker(d: { extensionPath?: string; fileExists: (p: string) => boolean }): string | null {
+  const candidates: string[] = [];
+  if (d.extensionPath) {
+    candidates.push(
+      path.join(d.extensionPath, 'out', 'mcpDoctorWorker.bundle.js'),
+      path.join(d.extensionPath, 'out', 'mcpDoctorWorker.js'),
+    );
   }
+  const here = moduleDir();
+  if (here) {
+    candidates.push(
+      path.join(here, 'mcpDoctorWorker.bundle.js'),
+      path.join(here, 'mcpDoctorWorker.js'),
+    );
+  }
+  for (const file of candidates) {
+    if (d.fileExists(file)) { return file; }
+  }
+  return null;
+}
+
+/**
+ * Run the bundled library in a child. The extension host only waits.
+ * Tests pass `workerPath` (or `inProcess`) so they do not need the bundle.
+ */
+function spawnBundledDoctor(
+  dir: string,
+  opts: { full: boolean; repair: boolean },
+  deps: DoctorDeps,
+  onChild: (stop: () => void) => void,
+): Promise<unknown> {
+  const exists = deps.fileExists ?? ((p: string) => { try { return fs.existsSync(p); } catch { return false; } });
+  const script = deps.workerPath ?? bundledDoctorWorker({
+    ...(deps.extensionPath ? { extensionPath: deps.extensionPath } : {}),
+    fileExists: exists,
+  });
+  if (!script) { return Promise.resolve({ error: 'The bundled MCP check is not in this install.' }); }
+  const payload = JSON.stringify({ dir, full: opts.full, repair: opts.repair });
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    const finish = (report: unknown): void => {
+      if (settled) { return; }
+      settled = true;
+      resolve(report);
+    };
+    let child: ChildProcess;
+    try {
+      child = spawn(deps.execPath ?? process.execPath, [script, payload], {
+        cwd: dir,
+        env: cliEnv(deps.env ?? process.env),
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      finish({ error: scrubDoctorText(message).slice(0, 300) || 'The MCP check failed.' });
+      return;
+    }
+    const stop = (): void => {
+      try { (deps.killTree ?? defaultKillTree)(child.pid); } catch { /* best effort */ }
+    };
+    running.set(child, stop);
+    onChild(stop);
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      if (stdout.length < 8 * 1024 * 1024) { stdout += chunk; }
+      if (settled) { return; }
+      // One complete JSON report, and the child has not exited (a probe pipe
+      // can keep it alive). Take the report and stop the child. Mixed stdout
+      // (a log line, then the object) does not parse as a whole and waits for
+      // close, where parseDoctorStdout keeps the last object.
+      const parsed = completeDoctorStdout(stdout);
+      if (parsed === undefined) { return; }
+      running.delete(child);
+      finish(parsed);
+      try { stop(); } catch { /* best effort */ }
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      if (stderr.length < 64 * 1024) { stderr += chunk; }
+    });
+    child.on('error', (err) => {
+      running.delete(child);
+      finish({ error: scrubDoctorText(err.message).slice(0, 300) || 'The MCP check failed.' });
+    });
+    child.on('close', () => {
+      running.delete(child);
+      const parsed = parseDoctorStdout(stdout);
+      if (parsed !== undefined) { finish(parsed); return; }
+      const line = scrubDoctorText(stderr).trim().split('\n').filter(Boolean).pop();
+      finish({ error: (line || 'The MCP check gave no answer.').slice(0, 300) });
+    });
+  });
 }
 
 function failureText(err: unknown, stderr: string, stdout: string): string {
@@ -636,6 +768,21 @@ function isUnavailable(stderr: string, stdout: string): boolean {
   // Older than 1.4.140: `error: unknown option '--json'`. A CLI with `mcp` but
   // no doctor: `unknown command 'doctor'`. Either way this binary cannot check.
   return /unknown command|unknown option|too many arguments/i.test(`${stderr}\n${stdout}`);
+}
+
+/** Stdout that is exactly one doctor JSON object (still streaming otherwise). */
+function completeDoctorStdout(out: string): unknown | undefined {
+  const trimmed = out.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) { return undefined; }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return undefined; }
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.status === 'string' || typeof record.error === 'string' || Array.isArray(record.entries)) {
+      return parsed;
+    }
+  } catch { /* a partial chunk */ }
+  return undefined;
 }
 
 /**
@@ -792,7 +939,7 @@ function execText(cmd: string, args: string[], deps: DoctorDeps, timeoutMs: numb
 }
 
 async function probeCliVersion(cmd: string, deps: DoctorDeps): Promise<string | undefined> {
-  const { stdout, stderr } = await execText(cmd, ['--version'], deps, 3_000);
+  const { stdout, stderr } = await execText(cmd, ['--version'], deps, deps.versionProbeMs ?? CLI_VERSION_PROBE_MS);
   return parseCliVersion(`${stdout}\n${stderr}`);
 }
 
@@ -854,19 +1001,21 @@ async function runOnce(dir: string, opts: DoctorRunOptions, deps: DoctorDeps, no
       checkedAt: now,
     };
   }
-  const inProcess = deps.inProcess ?? defaultInProcess;
+  let stopChild: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<DoctorSummary>((resolve) => {
     timer = setTimeout(() => {
-      try { killMcpDoctorProbes(); } catch { /* best effort */ }
+      try { stopChild?.(); } catch { /* best effort */ }
       resolve({ ok: false, error: 'The MCP check took too long and was stopped.', checkedAt: now });
     }, limit);
   });
-  // The UI may stop waiting. The library call keeps going (a repair can still
-  // delete an npx copy), so the next check on this folder waits for it.
+  // The UI may stop waiting. A repair's child is killed with the timeout; an
+  // injected in-process stand-in (tests) keeps going, and the next check waits.
   const work = (async (): Promise<DoctorSummary> => {
     try {
-      const report = await inProcess(dir, { full: !!opts.full, repair: !!opts.repair });
+      const report = deps.inProcess
+        ? await deps.inProcess(dir, { full: !!opts.full, repair: !!opts.repair })
+        : await spawnBundledDoctor(dir, { full: !!opts.full, repair: !!opts.repair }, deps, (stop) => { stopChild = stop; });
       return summarizeDoctorReport(report, now);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -882,7 +1031,9 @@ async function runOnce(dir: string, opts: DoctorRunOptions, deps: DoctorDeps, no
 /**
  * Run the doctor for `dir`. Never throws. A missing folder or a relative path
  * is an error string safe to show. Answers are reused until `forgetMcpDoctor`,
- * `force`, a repair, or DOCTOR_TTL_MS.
+ * `force`, a repair, or DOCTOR_TTL_MS. A passive failure is kept only for the
+ * backoff (a minute, then two, capped at {@link MCP_BACKOFF_MAX_MS}) and that
+ * wait resets after a successful check.
  */
 export function runMcpDoctor(dir: string, opts: DoctorRunOptions = {}, deps: DoctorDeps = {}): Promise<DoctorSummary> {
   const now = deps.now ?? Date.now;
@@ -898,7 +1049,7 @@ export function runMcpDoctor(dir: string, opts: DoctorRunOptions = {}, deps: Doc
   // Repair uses the full check's limits, so it must not be reused as a passive answer.
   const key = `${opts.full || opts.repair ? 'f' : 'q'}:${resolvedDir}`;
   const hit = cache.get(key);
-  if (!opts.repair && !opts.force && hit && now() - hit.at < DOCTOR_TTL_MS) { return hit.p; }
+  if (!opts.repair && !opts.force && hit && now() - hit.at < hit.holdMs) { return hit.p; }
   const before = Promise.all([
     lastRun.get(resolvedDir) ?? Promise.resolve(),
     behind.get(resolvedDir) ?? Promise.resolve(),
@@ -910,9 +1061,20 @@ export function runMcpDoctor(dir: string, opts: DoctorRunOptions = {}, deps: Doc
   // so a later redraw cannot put the old card flags back.
   if (opts.full || opts.repair) { cache.delete(`q:${resolvedDir}`); }
   if (opts.repair) { forgetMcpDoctor(resolvedDir); }
-  cache.set(key, { at: now(), p });
+  cache.set(key, { at: now(), holdMs: DOCTOR_TTL_MS, p });
   void p.then((summary) => {
-    if (!summary.ok && !summary.unavailable && cache.get(key)?.p === p) { cache.delete(key); }
+    const entry = cache.get(key);
+    const passive = !opts.full && !opts.repair && !opts.force;
+    if (summary.ok) {
+      passiveBackoff.delete(resolvedDir);
+    } else if (!summary.unavailable && entry?.p === p) {
+      if (passive) {
+        entry.at = now();
+        entry.holdMs = noteBackoff(resolvedDir);
+      } else {
+        cache.delete(key);
+      }
+    }
     notify(resolvedDir, summary);
   });
   return p;
