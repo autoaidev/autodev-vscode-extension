@@ -1,12 +1,9 @@
 name: Publish (npm + VS Code Marketplace)
 
+# Manual only. Releases are published locally today (vsce publish + uploads);
+# this workflow is here in case the owner later moves publishing to CI.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'package.json'   # only run when package.json changes (version bump)
-  workflow_dispatch:     # allow manual re-run from the Actions tab
+  workflow_dispatch:     # run by hand from the Actions tab
 
 jobs:
   publish:
@@ -18,18 +15,25 @@ jobs:
         with:
           fetch-depth: 2   # need HEAD~1 for the version diff below
 
+      # Node 22 matches local release builds; the test runner needs it for
+      # TypeScript type stripping and --test globs.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           registry-url: 'https://registry.npmjs.org'
 
+      # autodev-cli comes from npm at the exact version pinned in
+      # package.json, so this resolves the same CLI as a local release build.
       - name: Install dependencies
         run: npm ci
 
       - name: Compile
         run: npm run compile
+
+      - name: Test
+        run: npm test
 
       - name: Detect version change
         id: version_check

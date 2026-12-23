@@ -14,16 +14,7 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "sourceMap": true,
-    "declaration": false,
-    "baseUrl": ".",
-    "paths": {
-      "autodev-cli/*": [
-        "../autodev-cli/out/*"
-      ],
-      "autodev-cli": [
-        "../autodev-cli/out/cli"
-      ]
-    }
+    "declaration": false
   },
   "include": [
     "src"
