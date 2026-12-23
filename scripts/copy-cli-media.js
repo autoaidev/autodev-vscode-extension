@@ -17,11 +17,22 @@
 const fs = require('fs');
 const path = require('path');
 
-const src = path.resolve(__dirname, '..', '..', 'autodev-cli', 'media', 'profile');
+// Read the media from the installed autodev-cli package (the exact version
+// pinned in package.json devDependencies), the same package esbuild bundles the
+// shared core from. Local release builds and CI therefore ship identical media.
+let cliRoot;
+try {
+  cliRoot = path.dirname(require.resolve('autodev-cli/package.json'));
+} catch (err) {
+  console.error(`copy-cli-media: autodev-cli is not installed — run \`npm ci\` first (${err.message})`);
+  process.exit(1);
+}
+const cliVersion = require(path.join(cliRoot, 'package.json')).version;
+const src = path.join(cliRoot, 'media', 'profile');
 const dest = path.resolve(__dirname, '..', 'media', 'profile');
 
 if (!fs.existsSync(src)) {
-  console.error(`copy-cli-media: source not found: ${src} — is autodev-cli checked out beside this repo?`);
+  console.error(`copy-cli-media: source not found: ${src} — the installed autodev-cli@${cliVersion} ships no media/profile/`);
   process.exit(1);
 }
 
@@ -37,7 +48,7 @@ let n = 0;
 for (const f of fs.readdirSync(src)) {
   if (f.endsWith('.md')) { fs.copyFileSync(path.join(src, f), path.join(dest, f)); n++; }
 }
-console.log(`copy-cli-media: copied ${n} profile section(s) from CLI → media/profile/`);
+console.log(`copy-cli-media: copied ${n} profile section(s) from autodev-cli@${cliVersion} → media/profile/`);
 
 // Parity check against the bundled profileBuilder's section list. Every section
 // the extension will try to deploy at runtime must have its md on disk here.
@@ -54,7 +65,7 @@ const missing = sections
 if (missing.length > 0) {
   console.error(
     `copy-cli-media: FAIL — ${missing.length} profile section file(s) named in PROFILE_SECTIONS are missing from media/profile/:\n  ${missing.join('\n  ')}\n` +
-      `The CLI's profile media is out of sync with the extension. Rebuild/refresh the sibling autodev-cli checkout.`,
+      `The installed autodev-cli@${cliVersion} ships profile media that does not match its PROFILE_SECTIONS.`,
   );
   process.exit(1);
 }
@@ -68,7 +79,7 @@ console.log(`copy-cli-media: parity OK — all ${sections.length} PROFILE_SECTIO
 // NOT wipe skills the extension already carries, so the new master `autodev` skill
 // ships without disturbing pre-existing bundled skills.
 // ---------------------------------------------------------------------------
-const skillsSrc = path.resolve(__dirname, '..', '..', 'autodev-cli', 'media', 'skills');
+const skillsSrc = path.join(cliRoot, 'media', 'skills');
 const skillsDest = path.resolve(__dirname, '..', 'media', 'skills');
 let skillCount = 0;
 if (fs.existsSync(skillsSrc)) {
@@ -92,7 +103,7 @@ const masterSkill = path.join(skillsDest, 'autodev', 'SKILL.md');
 if (!fs.existsSync(masterSkill)) {
   console.error(
     'copy-cli-media: FAIL — the master skill media/skills/autodev/SKILL.md is missing after sync. ' +
-      'Run `npm run build` (or `npm run gen:skill`) in the sibling autodev-cli so the generator emits it.',
+      `The installed autodev-cli@${cliVersion} does not ship it; pin a CLI release that does.`,
   );
   process.exit(1);
 }

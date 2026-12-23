@@ -5,6 +5,10 @@ on:
     branches:
       - main
       - master
+  pull_request:          # build + test only; the upload step below never runs on PRs
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -14,17 +18,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Node 22 matches local release builds; the test runner needs it for
+      # TypeScript type stripping and --test globs.
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
+      # autodev-cli comes from npm at the exact version pinned in
+      # package.json, so this resolves the same CLI as a local release build.
       - name: Install dependencies
         run: npm ci
 
+      - name: Compile
+        run: npm run compile
+
+      - name: Test
+        run: npm test
+
+      # Same vsce as local releases (@vscode/vsce 3.x, not the deprecated `vsce` 2.x).
       - name: Package extension
-        run: npx vsce package --no-dependencies
+        run: npx --yes @vscode/vsce@3.9.2 package --no-dependencies
 
       - name: Get version and filename
         id: meta
@@ -35,6 +50,7 @@ jobs:
           echo "filename=${NAME}-${VERSION}.vsix" >> $GITHUB_OUTPUT
 
       - name: Upload via SFTP
+        if: github.event_name == 'push'
         env:
           FTP_SERVER: ${{ secrets.FTP_SERVER }}
           FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
