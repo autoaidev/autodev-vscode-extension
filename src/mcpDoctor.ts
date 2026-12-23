@@ -6,7 +6,7 @@
 // and the bundled library:
 //   1. AUTODEV_CLI_JS, when that file exists (an explicit override)
 //   2. the autodev-cli package this extension already imports
-//      (node_modules/autodev-cli, or the sibling checkout), run with node
+//      (node_modules/autodev-cli), run with node
 //   3. in a published VSIX there is no bundled file. The in-process doctor
 //      is the CLI this extension was built with, and it is preferred.
 //      `autodev` on PATH is spawned only when its version is new enough
@@ -636,13 +636,8 @@ export function resolveAutodevCli(d: {
     return { cmd: d.execPath, prefix: [override], via: 'env' };
   }
   if (d.extensionPath) {
-    const bundled = [
-      path.join(d.extensionPath, 'node_modules', 'autodev-cli', 'bin', 'autodev.js'),
-      path.join(d.extensionPath, '..', 'autodev-cli', 'bin', 'autodev.js'),
-    ];
-    for (const file of bundled) {
-      if (d.fileExists(file)) { return { cmd: d.execPath, prefix: [file], via: 'bundled' }; }
-    }
+    const bundled = path.join(d.extensionPath, 'node_modules', 'autodev-cli', 'bin', 'autodev.js');
+    if (d.fileExists(bundled)) { return { cmd: d.execPath, prefix: [bundled], via: 'bundled' }; }
   }
   const bin = detectBinPath('autodev', {
     platform: d.platform,

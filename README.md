@@ -488,19 +488,19 @@ So the AI can operate without interactive prompts, the extension writes provider
 
 ## Development
 
-The engine is the published `autodev-cli` npm package, pinned to an exact version in `package.json` `devDependencies`. `npm ci` installs it, esbuild bundles its shared core, and `scripts/copy-cli-media.js` copies its `media/` into the extension, so local release builds and CI build from the same CLI. To ship a new CLI, publish it to npm first, then bump the pin (`npm install --save-dev --save-exact autodev-cli@<version>`). To try an unpublished CLI checkout locally, run `npm install --no-save ../autodev-cli`, and `npm ci` again before a release build.
+The engine is the published `autodev-cli` npm package, pinned to an exact version in `package.json` `devDependencies`. `npm ci` installs it, esbuild bundles its shared core, and `scripts/copy-cli-media.js` copies its `media/` into the extension, so local release builds and CI build from the same CLI. To ship a new CLI, publish it to npm first, then bump the pin (`npm install --save-dev --save-exact autodev-cli@<version>`). To try an unpublished CLI checkout locally, run `npm install --no-save ../autodev-cli` and compile with `AUTODEV_ALLOW_UNPINNED_CLI=1`. Without that variable the build fails when the installed CLI is not the pinned version, so run `npm ci` again before a release build.
 
 ```bash
 git clone https://github.com/autoaidev/autodev-vscode-extension
 cd autodev-vscode-extension
 npm ci
-npm run compile     # tsc -p ./  then  esbuild bundle → out/extension.bundle.js
+npm run compile     # clear out/, tsc -p ./, then esbuild bundle → out/extension.bundle.js
 npm test            # node --test over src/**/*.test.ts (Node 22+)
 ```
 
 | Script | Does |
 |---|---|
-| `npm run compile` | Type-check with `tsc`, then bundle with esbuild into `out/extension.bundle.js` |
+| `npm run compile` | Clear `out/`, type-check with `tsc`, then bundle with esbuild into `out/extension.bundle.js` |
 | `npm run watch` | Incremental `tsc -watch` |
 | `npm run lint` | `eslint src --ext ts` |
 | `npm test` | Unit tests (`src/**/*.test.ts`) with Node's built-in test runner; CI runs them on pull requests and on pushes to main |
@@ -510,9 +510,8 @@ Press **F5** to launch the Extension Development Host. `npm test` runs without V
 Package / publish (see [PUBLISH.md](PUBLISH.md)):
 
 ```bash
-npm install -g @vscode/vsce
-vsce package        # → autoaidev-<version>.vsix
-vsce publish
+npx @vscode/vsce@3.9.2 package --no-dependencies   # → autoaidev-<version>.vsix
+npx @vscode/vsce@3.9.2 publish --no-dependencies
 ```
 
 Releases are published locally (`vsce publish` plus the VSIX uploads). CI only builds, tests and packages on pushes and pull requests. The **Publish** workflow and the SFTP upload in **Build and Upload VSIX** run only when started by hand from the Actions tab (`workflow_dispatch`), in case the owner later moves publishing to CI.

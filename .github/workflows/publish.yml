@@ -5,9 +5,19 @@ name: Publish (npm + VS Code Marketplace)
 on:
   workflow_dispatch:     # run by hand from the Actions tab
 
+permissions:
+  contents: read
+
 jobs:
   publish:
+    # Publish only from main, even when dispatched on another branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      # A step's `if` cannot rely on that step's own `env`, so the PAT gate
+      # is a job-level flag. It holds only "true"/"false"; the token itself
+      # stays in the publish step's env, out of reach of npm ci's scripts.
+      HAS_VSCE_PAT: ${{ secrets.VSCE_PAT != '' }}
 
     steps:
       - name: Checkout
@@ -74,7 +84,7 @@ jobs:
 
       # ── VS Code Marketplace ──────────────────────────────────────────────
       - name: Publish to VS Code Marketplace
-        if: steps.version_check.outputs.changed == 'true' && env.VSCE_PAT != ''
+        if: steps.version_check.outputs.changed == 'true' && env.HAS_VSCE_PAT == 'true'
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: npx @vscode/vsce publish -p "$VSCE_PAT"
