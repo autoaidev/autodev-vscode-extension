@@ -488,7 +488,7 @@ So the AI can operate without interactive prompts, the extension writes provider
 
 ## Development
 
-The engine is the published `autodev-cli` npm package, pinned to an exact version in `package.json` `devDependencies`. `npm ci` installs it, esbuild bundles its shared core, and `scripts/copy-cli-media.js` copies its `media/` into the extension, so local release builds and CI build from the same CLI. To ship a new CLI, publish it to npm first, then bump the pin (`npm install --save-dev --save-exact autodev-cli@<version>`). To try an unpublished CLI checkout locally, run `npm install --no-save ../autodev-cli` and compile with `AUTODEV_ALLOW_UNPINNED_CLI=1`. Without that variable the build fails when the installed CLI is not the pinned version, so run `npm ci` again before a release build.
+The engine is the published `autodev-cli` npm package, pinned to an exact version in `package.json` `devDependencies`. `npm ci` installs it, esbuild bundles its shared core, and `scripts/copy-cli-media.js` copies its `media/` into the extension, so local release builds and CI build from the same CLI. To ship a new CLI, publish it to npm first, then bump the pin (`npm install --save-dev --save-exact autodev-cli@<version>`). To try an unpublished CLI checkout locally, run `npm install --no-save ../autodev-cli` and compile with `AUTODEV_ALLOW_UNPINNED_CLI=1`. Without that variable the build fails when the installed CLI is not the pinned version from npm, and a linked checkout always fails, even at the same version number. Run `npm ci` again before a release build.
 
 ```bash
 git clone https://github.com/autoaidev/autodev-vscode-extension
@@ -514,7 +514,7 @@ npx @vscode/vsce@3.9.2 package --no-dependencies   # → autoaidev-<version>.vsi
 npx @vscode/vsce@3.9.2 publish --no-dependencies
 ```
 
-Releases are published locally (`vsce publish` plus the VSIX uploads). CI only builds, tests and packages on pushes and pull requests. The **Publish** workflow and the SFTP upload in **Build and Upload VSIX** run only when started by hand from the Actions tab (`workflow_dispatch`), in case the owner later moves publishing to CI.
+Releases are published locally (`vsce publish` plus the VSIX uploads). CI only builds, tests and packages on pushes and pull requests. The **Publish** workflow and the SFTP upload in **Build and Upload VSIX** run only when started by hand from the Actions tab (`workflow_dispatch`) on `main`, in case the owner later moves publishing to CI. A manual run uses the workflow file of the branch it is started on, so the `main` check in these files does not cover older branches. A GitHub Environment limited to `main`, holding the publish and upload secrets, would be the stronger guard. That is the owner's decision; none exists today.
 
 ### Project structure
 

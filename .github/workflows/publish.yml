@@ -14,10 +14,11 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
-      # A step's `if` cannot rely on that step's own `env`, so the PAT gate
-      # is a job-level flag. It holds only "true"/"false"; the token itself
-      # stays in the publish step's env, out of reach of npm ci's scripts.
+      # A step's `if` cannot rely on that step's own `env`, so the token gates
+      # are job-level flags. They hold only "true"/"false"; the tokens
+      # themselves stay in the publish steps' env, out of reach of npm ci's scripts.
       HAS_VSCE_PAT: ${{ secrets.VSCE_PAT != '' }}
+      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
 
     steps:
       - name: Checkout
@@ -77,7 +78,7 @@ jobs:
           echo "npm registry: $REMOTE, local: $LOCAL"
 
       - name: Publish to npm
-        if: steps.npm_check.outputs.publish == 'true'
+        if: steps.npm_check.outputs.publish == 'true' && env.HAS_NPM_TOKEN == 'true'
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
