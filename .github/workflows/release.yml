@@ -51,9 +51,10 @@ jobs:
           echo "filename=${NAME}-${VERSION}.vsix" >> $GITHUB_OUTPUT
 
       # Releases are uploaded locally today. Push and pull_request runs only
-      # build, test and package; the upload runs only on a manual dispatch.
+      # build, test and package; the upload runs only on a manual dispatch
+      # of main, so another branch's build never becomes autoaidev-latest.vsix.
       - name: Upload via SFTP
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:
           FTP_SERVER: ${{ secrets.FTP_SERVER }}
           FTP_USERNAME: ${{ secrets.FTP_USERNAME }}

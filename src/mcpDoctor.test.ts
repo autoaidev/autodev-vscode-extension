@@ -285,10 +285,8 @@ test('resolveAutodevCli: override, then the bundled package, then detectBinPath'
     env: { PATH: '/home/dev/.local/bin', HOME: '/home/dev' },
   })?.via, 'bundled');
   files.delete('/ext/node_modules/autodev-cli/bin/autodev.js');
-  files.add('/ext/../autodev-cli/bin/autodev.js');
-  // path.join collapses ../ so the sibling path is /autodev-cli/bin/autodev.js
-  files.add('/autodev-cli/bin/autodev.js');
-  assert.equal(resolveAutodevCli({ ...base, env: { PATH: '' } })?.via, 'bundled');
+  files.add('/autodev-cli/bin/autodev.js'); // a sibling checkout is not used
+  assert.notEqual(resolveAutodevCli({ ...base, env: { PATH: '' } })?.via, 'bundled');
   files.delete('/autodev-cli/bin/autodev.js');
   const onPath = resolveAutodevCli({
     ...base,

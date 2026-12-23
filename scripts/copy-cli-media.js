@@ -28,6 +28,16 @@ try {
   process.exit(1);
 }
 const cliVersion = require(path.join(cliRoot, 'package.json')).version;
+// A release must ship the pinned CLI. After a `npm install --no-save ../autodev-cli`
+// try-out, a forgotten `npm ci` would otherwise bundle the sibling checkout.
+const pinned = require('../package.json').devDependencies['autodev-cli'];
+// A linked checkout can carry the pinned version number with unpublished changes.
+let linked = false;
+try { linked = fs.lstatSync(path.resolve(__dirname, '..', 'node_modules', 'autodev-cli')).isSymbolicLink(); } catch { linked = true; }
+if ((cliVersion !== pinned || linked) && process.env.AUTODEV_ALLOW_UNPINNED_CLI !== '1') {
+  console.error(`copy-cli-media: installed autodev-cli@${cliVersion}${linked ? ' (a linked checkout)' : ''} is not the pinned ${pinned} from npm; run \`npm ci\` (or set AUTODEV_ALLOW_UNPINNED_CLI=1 for a local try-out)`);
+  process.exit(1);
+}
 const src = path.join(cliRoot, 'media', 'profile');
 const dest = path.resolve(__dirname, '..', 'media', 'profile');
 
