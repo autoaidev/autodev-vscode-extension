@@ -2,6 +2,13 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.400] — 2026-12-23
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.23 shared core.**
+  - MCP servers the office pushes with `enabled: false` are no longer loaded, and their keys are not kept. Servers the office lists as removed are unloaded from every provider config, while servers you added yourself stay. A push that carries a removed list is merged instead of replacing the whole set. Older office pushes behave as before.
+  - The office file browser refuses `.autodev/settings*.json`, the legacy `.vscode/autodev.json`, `.env*` files and any file that holds the agent's key (including hardlinks, renamed parent folders and base64 copies). A folder can opt back in locally with `autodev config set fileBrowserSecrets true`.
+
 ## [1.0.399] — 2026-12-23
 
 ### Changed
