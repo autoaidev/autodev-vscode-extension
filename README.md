@@ -515,6 +515,8 @@ vsce package        # → autoaidev-<version>.vsix
 vsce publish
 ```
 
+Releases are published locally (`vsce publish` plus the VSIX uploads). CI only builds, tests and packages on pushes and pull requests. The **Publish** workflow and the SFTP upload in **Build and Upload VSIX** run only when started by hand from the Actions tab (`workflow_dispatch`), in case the owner later moves publishing to CI.
+
 ### Project structure
 
 The extension is intentionally thin — VS Code-specific UI and glue only; the loop, providers, dispatcher, backup, and config logic come from `autodev-cli`.
