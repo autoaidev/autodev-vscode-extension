@@ -2,6 +2,17 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.399] — 2026-12-23
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.22 shared core.**
+  - Task results and failure text sent to the office are redacted before they are cut to length, so a token or key split by the cut no longer leaks its tail.
+  - Values that are meant to be the secret are sent unchanged: `vault_set`, `write_file` and `set_mcp_servers` arguments.
+  - Bare `API_KEY=`, `TOKEN=`, `PASSWORD=` and `SECRET=` assignments are redacted. The env-variable rule is anchored, so long uppercase runs no longer slow redaction down.
+  - **Check MCP setup** (the bundled doctor) no longer applies a folder's MCP env to its version probe. It masks keys in the command lines it reports, and package names such as `task-master-ai` stay intact.
+  - An ACP agent or grok keepalive whose binary is missing fails at once, instead of waiting out a 120-second timeout or crashing.
+  - Claude session lookup finds workspaces whose path contains `.`, `_`, a space or `/-`. The Claude project folder name is now encoded the way Claude encodes it, and the old name is still tried as a fallback.
+
 ## [1.0.398] — 2026-12-22
 
 ### Added
