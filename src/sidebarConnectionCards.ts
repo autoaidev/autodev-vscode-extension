@@ -146,11 +146,13 @@ export function renderOfficeCard(
   }
 
   const officeLabel = conn.officeName || conn.officeSlug;
-  const lead = leadFor(conn.status, conn.statusLabel, officeLabel
-    ? `<strong>${escHtml(officeLabel)}</strong>`
-    : conn.host
-      ? `the office at <strong>${escHtml(conn.host)}</strong>`
-      : 'an office');
+  const lead = conn.viaMcp && conn.statusHint
+    ? escHtml(conn.statusHint)
+    : leadFor(conn.status, conn.statusLabel, officeLabel
+      ? `<strong>${escHtml(officeLabel)}</strong>`
+      : conn.host
+        ? `the office at <strong>${escHtml(conn.host)}</strong>`
+        : 'an office');
   const agent = conn.agentName && conn.agentSlug && conn.agentName.toLowerCase() !== conn.agentSlug.toLowerCase()
     ? `${escHtml(conn.agentName)} <span class="oc-muted">(${escHtml(conn.agentSlug)})</span>`
     : conn.agentName || conn.agentSlug ? escHtml(conn.agentName || conn.agentSlug) : undefined;
@@ -161,7 +163,9 @@ export function renderOfficeCard(
     ['Server', conn.host && officeLabel ? escHtml(conn.host) : undefined],
     ['Key', keyFact(conn.tokenHint, origin)],
   ]);
-  const hint = conn.statusHint ? `<p class="oc-hint">${escHtml(conn.statusHint)}</p>` : '';
+  const hint = conn.viaMcp
+    ? `<p class="oc-hint">Starting the loop runs a second agent alongside your session.</p>`
+    : (conn.statusHint ? `<p class="oc-hint">${escHtml(conn.statusHint)}</p>` : '');
   const note = conn.note ? `<p class="oc-note">${escHtml(conn.note)}</p>` : '';
   const problem = failed ? problemRow(failed) : '';
 

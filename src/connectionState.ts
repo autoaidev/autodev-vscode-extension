@@ -155,6 +155,34 @@ export function hostKey(value: string | undefined): string | undefined {
   return value.toLowerCase();
 }
 
+/** Office character for an MCP-only folder: agent name, then session name, then endpoint. */
+export function mcpCharacterName(parts: {
+  agentName?: string;
+  sessionName?: string;
+  agentSlug?: string;
+}): string | undefined {
+  for (const value of [parts.agentName, parts.sessionName, parts.agentSlug]) {
+    if (typeof value !== 'string') { continue; }
+    const trimmed = safeDisplayLabel(value);
+    if (trimmed) { return trimmed; }
+  }
+  return undefined;
+}
+
+/** Status line for a folder connected with `autodev connect --mcp-only`. */
+export function mcpOnlyStatusLine(character: string | undefined): string {
+  const who = (character ?? '').trim();
+  return who ? `Connected as ${who} via MCP (no loop)` : 'Connected via MCP (no loop)';
+}
+
+/**
+ * Warning for the manual Start loop action. The loop still starts if the user
+ * confirms; this only says it would be a second agent next to their session.
+ */
+export function mcpOnlyStartWarning(character: string | undefined): string {
+  return `${mcpOnlyStatusLine(character)}. Starting the loop will run a second agent alongside your session.`;
+}
+
 function label(value: string | undefined): string | undefined {
   if (typeof value !== 'string') { return undefined; }
   const out = safeDisplayLabel(value);
@@ -183,6 +211,10 @@ export interface OfficeSettingsSlice {
   serverBaseUrl?: string;
   serverApiKey?: string;
   webhookSlug?: string;
+  /** `autodev connect --mcp-only`. Strict true; absent means a normal loop folder. */
+  mcpOnly?: boolean;
+  /** Display name from `autodev connect --session-name`, when set. */
+  sessionName?: string;
 }
 
 /** An entry in ~/.autodev/character-folders.json whose path is this folder. */
@@ -268,6 +300,11 @@ export interface OfficeConnection {
   presenceUntil?: number;
   /** The running loop uses an older binding: offer to restart it. */
   canRestart: boolean;
+  /**
+   * `mcpOnly` and the in-editor loop is not running. The user's session is the
+   * agent. `statusHint` is "Connected as <character> via MCP (no loop)".
+   */
+  viaMcp?: boolean;
 }
 
 interface Binding {
@@ -412,6 +449,25 @@ export function resolveOfficeConnection(src: OfficeSources): OfficeConnection {
   }
 
   Object.assign(out, liveStatus(src, binding, setup));
+  const loopActive = src.loopState === 'running' || src.loopState === 'paused' || src.loopState === 'stopping';
+  // mcpOnly: the user's own session is the agent. A loop they started on purpose
+  // still wins, and a removed agent is still removed. A fresh ws-presence.lock is
+  // never the MCP bridge (mcp-operate does not write it): only a loop does — in a
+  // terminal, the AutoDev app or another window — so that "Online elsewhere"
+  // stays, with its presence timer and the disconnect warning.
+  if (src.settings.mcpOnly === true && setup === 'folder' && !loopActive && !out.onlineElsewhere && out.statusLabel !== 'Removed') {
+    const who = mcpCharacterName({
+      agentName: out.agentName,
+      sessionName: src.settings.sessionName,
+      agentSlug: out.agentSlug,
+    });
+    out.viaMcp = true;
+    out.status = 'unknown';
+    out.statusLabel = 'Via MCP';
+    out.statusHint = mcpOnlyStatusLine(who);
+    out.onlineElsewhere = false;
+    out.presenceUntil = undefined;
+  }
   out.canDisconnect = !managed;
   out.canRestart = out.status === 'stale' && !managed;
   return out;

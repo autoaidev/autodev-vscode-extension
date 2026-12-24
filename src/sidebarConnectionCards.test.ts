@@ -78,6 +78,33 @@ test('office card ignores a SyntheticMem sign-in', () => {
   assert.deepEqual(actions(html), ['signInOffice', 'signInOfficeCustom', 'pasteOfficeInvite']);
 });
 
+test('office card, MCP only: names the character and keeps the loop as a second agent', () => {
+  const html = renderOfficeCard({
+    ...CONNECTED,
+    viaMcp: true,
+    status: 'unknown',
+    statusLabel: 'Via MCP',
+    statusHint: 'Connected as Bob via MCP (no loop)',
+  }, undefined);
+  assert.match(html, /oc-status oc-unknown"/);
+  assert.match(html, />Via MCP</);
+  assert.match(html, /oc-lead">Connected as Bob via MCP \(no loop\)</);
+  assert.match(html, /oc-hint">Starting the loop runs a second agent alongside your session\./);
+  assert.equal(html.includes('Press Start agent'), false);
+  assert.equal(html.includes('Not running'), false);
+  const nasty = renderOfficeCard({
+    ...CONNECTED,
+    viaMcp: true,
+    status: 'unknown',
+    statusLabel: 'Via MCP',
+    statusHint: 'Connected as <b>x</b> via MCP (no loop)',
+  }, undefined);
+  assert.equal(nasty.includes('<b>'), false);
+  assert.match(nasty, /Connected as &lt;b&gt;x&lt;\/b&gt; via MCP \(no loop\)/);
+  assertCspSafe(html);
+  assertCspSafe(nasty);
+});
+
 test('office card, connected: says so plainly, names office, agent, server, key hint, live status', () => {
   const html = renderOfficeCard(CONNECTED, undefined);
   assert.match(html, /Online in <strong>Acme HQ<\/strong>/);

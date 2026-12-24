@@ -28,6 +28,8 @@ import {
   MEMORY_DEMO_STATE_KEY,
   resolveMemoryConnection,
   resolveOfficeConnection,
+  mcpCharacterName,
+  mcpOnlyStatusLine,
   type MemoryConnection,
   type OfficeConnection,
   type WsSignal,
@@ -810,6 +812,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         ...(this._extensionVersion ? { extensionVersion: this._extensionVersion } : {}),
         mcpBroken: this._mcpOfficeBroken,
       }),
+      // Richer than the settings-only line once the office card has a name.
+      // Always sent once the office is resolved, so a loop found elsewhere clears it.
+      ...(office ? { mcpStatusLine: office.viaMcp ? (office.statusHint ?? '') : '' } : {}),
       memoryHtml: renderMemoryPanel(memory, latestSignIn('memory'), Date.now(), {
         mcpBroken: this._mcpMemoryBroken,
       }),
@@ -1360,6 +1365,23 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  /**
+   * Loop-bar text for an MCP-only folder that is actually bound. The webview
+   * shows it only while the loop is idle; a running loop keeps its own status.
+   */
+  private _mcpStatusLine(settings: AutodevSettings): string {
+    if (this._office?.viaMcp && this._office.statusHint) { return this._office.statusHint; }
+    // A resolved office card is the authority: not via MCP (a loop runs here or
+    // elsewhere, or the agent was removed) means no MCP line.
+    if (this._office) { return ''; }
+    if (settings.mcpOnly !== true) { return ''; }
+    if (!settings.wsUrl && !settings.webhookSlug) { return ''; }
+    return mcpOnlyStatusLine(mcpCharacterName({
+      sessionName: settings.sessionName,
+      agentSlug: settings.webhookSlug,
+    }));
+  }
+
   private _push(): void {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const sessionId = root ? (getSessionId(root, this._selectedProvider) ?? null) : null;
@@ -1434,6 +1456,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       tasks: this._tasks.map(t => ({ text: t.text, status: t.status, completedDate: t.completedDate, line: t.line })),
       loopState: this._loopState,
       loopTask: this._loopTask,
+      // MCP-only folder: the loop bar says who is connected, and its button
+      // is "Start loop". A running loop ignores this and shows its own state.
+      mcpStatusLine: this._mcpStatusLine(settings),
       claudeActivity: this._claudeActivity,
       // The office key and invite URL stay in the extension: masked, plus "is set" flags.
       settings: maskSettingsForWebview(settings),
@@ -1951,6 +1976,10 @@ window.addEventListener('message',function(e){
   } else if(msg.command==='syntheticmemResult' && typeof window.renderSyntheticmemResult==='function'){
     window.renderSyntheticmemResult(msg);
   } else if(msg.command==='connections'){
+    if(typeof msg.mcpStatusLine==='string' && msg.mcpStatusLine!==(state.mcpStatusLine||'')){
+      state.mcpStatusLine=msg.mcpStatusLine;
+      renderLoop();
+    }
     renderConnections(msg);
   } else if(msg.command==='settingsFieldError'){
     window.renderSettingsFieldError(msg);

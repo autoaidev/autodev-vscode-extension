@@ -23,6 +23,8 @@ import { injectStoredTokens } from './oauthConnect';
 import { redactOAuthText } from './oauthClient';
 import { isAttachedRoot } from 'autodev-cli/core/attachedFolder';
 import { updateJsonConfig } from 'autodev-cli/core/jsoncFile';
+import { shouldAutoStartTaskLoop } from './settingsIntent';
+import { mcpCharacterName, mcpOnlyStartWarning } from './connectionState';
 
 let _out: vscode.OutputChannel;
 // eslint-disable-next-line no-control-regex
@@ -111,6 +113,21 @@ export function activate(context: vscode.ExtensionContext): void {
         // would run inside YOUR VS Code process and its tools.
         vscode.window.showWarningMessage('AutoDev: this folder is attached to an office character — start it from the AutoDev app, not the editor.');
         return;
+      }
+      if (loopRoot) {
+        const bound = loadSettings();
+        // MCP-only: the user's own session is already the agent. Start stays
+        // available, but only after they confirm a second agent.
+        if (bound.mcpOnly === true) {
+          const who = mcpCharacterName({ sessionName: bound.sessionName, agentSlug: bound.webhookSlug });
+          const start = 'Start loop';
+          const picked = await vscode.window.showWarningMessage(
+            `AutoDev: ${mcpOnlyStartWarning(who)}`,
+            { modal: true },
+            start,
+          );
+          if (picked !== start) { return; }
+        }
       }
       vscode.window.showInformationMessage('AutoDev: Starting task loop');
       if (loopRoot) {
@@ -224,16 +241,25 @@ export function activate(context: vscode.ExtensionContext): void {
   // (`--setup-url` / `--connect`) and `autoStartLoop: true` is set in
   // .autodev/settings.json. Without this, the user has to click ▶ Start every
   // time they reopen the IDE — which is surprising for the CLI-driven flow.
-  if (root && !attached) { // never auto-start in an attached folder (even if autoStartLoop were set)
+  // Never auto-start in an attached folder, or when `mcpOnly` is set
+  // (`autodev connect --mcp-only`): that session is already the agent.
+  if (root) {
     try {
       const s = loadSettings();
-      if (s.autoStartLoop && s.wsUrl) {
+      if (shouldAutoStartTaskLoop({
+        attached,
+        autoStartLoop: s.autoStartLoop,
+        wsUrl: s.wsUrl,
+        mcpOnly: s.mcpOnly,
+      })) {
         log(`autoStartLoop=true and wsUrl set → starting task loop in 1s`);
         setTimeout(() => {
           if (taskLoopRunner.state === 'idle') {
             void vscode.commands.executeCommand('autodev.startTaskLoop');
           }
         }, 1000);
+      } else if (!attached && s.mcpOnly === true && s.autoStartLoop && s.wsUrl) {
+        log('mcpOnly=true → not auto-starting the task loop');
       }
     } catch (err) {
       log(`autoStart check failed: ${(err as Error).message}`);
