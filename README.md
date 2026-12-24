@@ -372,7 +372,8 @@ Stored in `.autodev/settings.json` (auto-added to `.gitignore`). The legacy `.vs
 | `provider` | `claude-cli` | Active provider mode (see [AI Providers](#ai-providers)) |
 | `fallbackProvider` / `fallbackProviderEnabled` | `opencode-cli` / `false` | Provider to fall back to when the primary is unavailable |
 | `claudeModel` / `grokModel` / `copilotModel` / `opencodeModel` | _(empty)_ | Per-provider model override |
-| `autoStartLoop` | `false` | Start the loop automatically on activation |
+| `autoStartLoop` | `false` | Start the loop automatically on activation. Ignored when `mcpOnly` is true |
+| `mcpOnly` | `false` | Set by `autodev connect --mcp-only`. The folder stays connected through MCP and the extension does not auto-start a loop. Start loop asks before running a second agent next to your session |
 
 ### Loop
 

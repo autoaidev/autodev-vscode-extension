@@ -17,6 +17,7 @@
 //     defaults dump), so a user's toggle must be recorded with
 //     markExplicitSetting, and the on-disk marker must survive every later save.
 
+import { isAttachedRoot } from 'autodev-cli/core/attachedFolder';
 import {
   EXPLICIT_SETTINGS_MARKER,
   loadSettingsForRoot,
@@ -62,4 +63,36 @@ export function noteResumeSessionChoice(root: string, before: unknown, after: un
   if (Boolean(before) === Boolean(after)) { return false; }
   markExplicitSetting(root, 'resumeSession');
   return true;
+}
+
+/**
+ * Whether opening this folder should start the task loop.
+ *
+ * Today's rule: a non-attached folder with `autoStartLoop` and a `wsUrl`.
+ * `mcpOnly: true` (`autodev connect --mcp-only`) never auto-starts — the
+ * user's own session is already the agent, and a loop would be a second one.
+ * Absent or any value other than strict `true` leaves today's rule alone.
+ * Settings come from `loadSettingsForRoot`, the same read `loadSettings()` uses.
+ */
+export function shouldAutoStartTaskLoop(input: {
+  attached: boolean;
+  autoStartLoop: boolean;
+  wsUrl: string;
+  mcpOnly: boolean;
+}): boolean {
+  if (input.attached) { return false; }
+  if (input.mcpOnly === true) { return false; }
+  // Same check the extension used before: a truthy flag and a non-empty wsUrl.
+  return !!input.autoStartLoop && !!input.wsUrl;
+}
+
+/** Read this folder's settings and decide. Never throws on a missing file. */
+export function autoStartFromSettings(root: string): boolean {
+  const s = loadSettingsForRoot(root);
+  return shouldAutoStartTaskLoop({
+    attached: isAttachedRoot(root),
+    autoStartLoop: s.autoStartLoop,
+    wsUrl: s.wsUrl,
+    mcpOnly: s.mcpOnly,
+  });
 }

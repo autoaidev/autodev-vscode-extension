@@ -55,11 +55,20 @@ function renderLoop(){
     btnEl.innerHTML='&#9632; Stop';
     btnEl.disabled=true;
   }else{
-    // Stopped. The card says "The agent is not running" in the same words.
+    // Stopped. A normal folder says the agent is not running. An MCP-only
+    // folder (autodev connect --mcp-only) is already connected: the user's
+    // session is the agent, so the status names that character and Start
+    // stays available as "Start loop" (the host warns before it runs).
     statusEl.className='loop-status';
-    statusEl.innerHTML='&#9711; Not running';
+    var mcpLine=state.mcpStatusLine;
+    if(mcpLine){
+      statusEl.textContent=mcpLine;
+      btnEl.innerHTML='&#9654; Start loop';
+    }else{
+      statusEl.innerHTML='&#9711; Not running';
+      btnEl.innerHTML='&#9654; Start agent';
+    }
     btnEl.className='loop-btn';
-    btnEl.innerHTML='&#9654; Start agent';
     // Gate Start on Step-0 provider readiness: if we probed and the CLI is
     // missing, disable it and point at the blocker instead of a silent spawn
     // failure. installed===null (probe pending) leaves Start enabled.
@@ -70,7 +79,7 @@ function renderLoop(){
       btnEl.onclick=null;
     }else{
       btnEl.disabled=false;
-      btnEl.title='';
+      btnEl.title=mcpLine?'Starts a second agent alongside your session.':'';
       btnEl.onclick=function(){vscode.postMessage({command:'startLoop'});};
     }
   }
@@ -125,7 +134,7 @@ function renderTasks(){
       +'<div class="fr-step '+(provOk?'fr-done':'')+'">'+c1+' 1. Provider ready'+(provOk?'':' &mdash; see the banner above')+'</div>'
       +'<div class="fr-step">&#9675; 2. Add a task above &#8593; '
         +'<button class="fr-example" id="addExampleTaskBtn">Add example task</button></div>'
-      +'<div class="fr-step">&#9675; 3. Press <strong>&#9654; Start agent</strong></div>'
+      +'<div class="fr-step">&#9675; 3. Press <strong>&#9654; '+(state.mcpStatusLine?'Start loop':'Start agent')+'</strong></div>'
       +'</div>';
     var ex=document.getElementById('addExampleTaskBtn');
     if(ex){ex.onclick=function(){vscode.postMessage({command:'addExampleTask'});};}

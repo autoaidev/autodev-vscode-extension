@@ -31,6 +31,9 @@ import {
   maskToken,
   MEMORY_DEMO_STATE_KEY,
   resolveMemoryConnection,
+  mcpCharacterName,
+  mcpOnlyStartWarning,
+  mcpOnlyStatusLine,
   resolveOfficeConnection,
   type OfficeSources,
 } from './connectionState.ts';
@@ -181,6 +184,73 @@ test('settings.json wsUrl (autodev connect, pasted invite)', () => {
   assert.equal(conn.statusHint, 'The agent is not running. Press Start agent to bring it online.');
   assert.equal(conn.canDisconnect, true);
   assertNoToken(conn, key);
+});
+
+test('mcpOnly: connected via MCP with no loop, even when a presence lock looks live', () => {
+  const now = 5_000_000;
+  const conn = resolveOfficeConnection(sources({
+    settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), mcpOnly: true, sessionName: 'Ada' },
+    now,
+    presence: { pid: 4242, slug: 'bob', ts: now - 10_000, alive: true },
+  }));
+  assert.equal(conn.viaMcp, true);
+  assert.equal(conn.status, 'unknown');
+  assert.equal(conn.statusLabel, 'Via MCP');
+  assert.equal(conn.statusHint, 'Connected as Ada via MCP (no loop)');
+  assert.equal(conn.onlineElsewhere, false);
+  assert.equal(conn.presenceUntil, undefined);
+});
+
+test('mcpOnly uses the endpoint when the folder has no display name', () => {
+  const conn = resolveOfficeConnection(sources({
+    settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), mcpOnly: true },
+  }));
+  assert.equal(conn.statusHint, 'Connected as bob via MCP (no loop)');
+});
+
+test('mcpOnly prefers the office character name over the session name', () => {
+  const conn = resolveOfficeConnection(sources({
+    settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), mcpOnly: true, sessionName: 'Ada' },
+    oauth: stored(token(), 'acme'),
+    oauthSlug: 'acme',
+  }));
+  // Sign-in wins the binding, so the character is the signed-in agent, not the pasted endpoint.
+  assert.equal(conn.agentName, 'Bob');
+  assert.equal(conn.statusHint, 'Connected as Bob via MCP (no loop)');
+});
+
+test('mcpOnly on a folder the app manages keeps that folder\'s own status', () => {
+  const conn = resolveOfficeConnection(sources({
+    settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), mcpOnly: true, sessionName: 'Ada' },
+    attached: true,
+  }));
+  assert.equal(conn.viaMcp, undefined);
+  assert.equal(conn.managed, true);
+  assert.match(conn.statusHint ?? '', /AutoDev app/);
+});
+
+test('mcpOnly does not hide a loop the user started, or a removed agent', () => {
+  const settings = { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), mcpOnly: true, sessionName: 'Ada' };
+  const running = resolveOfficeConnection(sources({ settings, loopState: 'running', ws: BOB_ONLINE }));
+  assert.equal(running.viaMcp, undefined);
+  assert.equal(running.status, 'online');
+  assert.equal(running.statusLabel, 'Online');
+  const removed = resolveOfficeConnection(sources({ settings, ws: { ...BOB_ONLINE, state: 'removed' } }));
+  assert.equal(removed.statusLabel, 'Removed');
+  assert.equal(removed.viaMcp, undefined);
+});
+
+test('mcpOnly absent keeps today\'s offline status', () => {
+  const conn = resolveOfficeConnection(sources({
+    settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), sessionName: 'Ada' },
+  }));
+  assert.equal(conn.viaMcp, undefined);
+  assert.equal(conn.status, 'offline');
+  assert.equal(conn.statusHint, 'The agent is not running. Press Start agent to bring it online.');
+  assert.equal(mcpOnlyStatusLine(undefined), 'Connected via MCP (no loop)');
+  assert.equal(mcpCharacterName({ agentName: ' Bob ', sessionName: 'Ada', agentSlug: 'bob' }), 'Bob');
+  assert.match(mcpOnlyStartWarning('Ada'), /Connected as Ada via MCP \(no loop\)/);
+  assert.match(mcpOnlyStartWarning('Ada'), /second agent alongside your session/);
 });
 
 test('settings.json legacy fields without wsUrl', () => {

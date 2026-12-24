@@ -3,8 +3,8 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { applyLoopResumeDefault, SETTINGS_DEFAULTS } from 'autodev-cli/core/settingsLoader';
-import { clearOfficeMcpOptOut, keepExplicitMarker, noteResumeSessionChoice } from './settingsIntent.ts';
+import { applyLoopResumeDefault, loadSettingsForRoot, SETTINGS_DEFAULTS } from 'autodev-cli/core/settingsLoader';
+import { autoStartFromSettings, clearOfficeMcpOptOut, keepExplicitMarker, noteResumeSessionChoice } from './settingsIntent.ts';
 
 function tmpRoot(settings?: Record<string, unknown>): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-ext-intent-'));
@@ -62,4 +62,28 @@ test('a toggled-off resumeSession survives the loop-start migration', () => {
 test('control: an unmarked defaults-dump false IS migrated (the bug the marker prevents)', () => {
   const root = tmpRoot({ ...SETTINGS_DEFAULTS, resumeSession: false });
   assert.equal(applyLoopResumeDefault(root).resumeSession, true);
+});
+
+const LOOP_URL = 'wss://office.example/ws?token=agt_0123456789abcdef&endpoint=bob';
+
+test('mcpOnly true: no auto-start even with autoStartLoop and a wsUrl', () => {
+  const root = tmpRoot({ autoStartLoop: true, mcpOnly: true, wsUrl: LOOP_URL });
+  const loaded = loadSettingsForRoot(root);
+  assert.equal(loaded.mcpOnly, true);
+  assert.equal(loaded.autoStartLoop, true);
+  assert.equal(!!loaded.wsUrl, true);
+  assert.equal(autoStartFromSettings(root), false);
+});
+
+test('mcpOnly absent: auto-start follows today\'s rules', () => {
+  const start = tmpRoot({ autoStartLoop: true, wsUrl: LOOP_URL });
+  const raw = readRaw(start);
+  assert.equal(Object.prototype.hasOwnProperty.call(raw, 'mcpOnly'), false);
+  assert.equal(loadSettingsForRoot(start).mcpOnly, false);
+  assert.equal(autoStartFromSettings(start), true);
+  // Same read, the cases that already did not start.
+  assert.equal(autoStartFromSettings(tmpRoot({ autoStartLoop: false, wsUrl: LOOP_URL })), false);
+  assert.equal(autoStartFromSettings(tmpRoot({ autoStartLoop: true })), false);
+  assert.equal(autoStartFromSettings(tmpRoot({ autoStartLoop: true, wsUrl: LOOP_URL, attachedFolder: true })), false);
+  assert.equal(autoStartFromSettings(tmpRoot({ mcpOnly: false, autoStartLoop: true, wsUrl: LOOP_URL })), true);
 });
