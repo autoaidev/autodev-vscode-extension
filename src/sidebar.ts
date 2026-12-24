@@ -813,7 +813,8 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         mcpBroken: this._mcpOfficeBroken,
       }),
       // Richer than the settings-only line once the office card has a name.
-      ...(office?.viaMcp && office.statusHint ? { mcpStatusLine: office.statusHint } : {}),
+      // Always sent once the office is resolved, so a loop found elsewhere clears it.
+      ...(office ? { mcpStatusLine: office.viaMcp ? (office.statusHint ?? '') : '' } : {}),
       memoryHtml: renderMemoryPanel(memory, latestSignIn('memory'), Date.now(), {
         mcpBroken: this._mcpMemoryBroken,
       }),
@@ -1370,6 +1371,9 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
    */
   private _mcpStatusLine(settings: AutodevSettings): string {
     if (this._office?.viaMcp && this._office.statusHint) { return this._office.statusHint; }
+    // A resolved office card is the authority: not via MCP (a loop runs here or
+    // elsewhere, or the agent was removed) means no MCP line.
+    if (this._office) { return ''; }
     if (settings.mcpOnly !== true) { return ''; }
     if (!settings.wsUrl && !settings.webhookSlug) { return ''; }
     return mcpOnlyStatusLine(mcpCharacterName({
@@ -1972,7 +1976,7 @@ window.addEventListener('message',function(e){
   } else if(msg.command==='syntheticmemResult' && typeof window.renderSyntheticmemResult==='function'){
     window.renderSyntheticmemResult(msg);
   } else if(msg.command==='connections'){
-    if(typeof msg.mcpStatusLine==='string' && msg.mcpStatusLine){
+    if(typeof msg.mcpStatusLine==='string' && msg.mcpStatusLine!==(state.mcpStatusLine||'')){
       state.mcpStatusLine=msg.mcpStatusLine;
       renderLoop();
     }

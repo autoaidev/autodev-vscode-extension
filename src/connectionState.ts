@@ -450,10 +450,12 @@ export function resolveOfficeConnection(src: OfficeSources): OfficeConnection {
 
   Object.assign(out, liveStatus(src, binding, setup));
   const loopActive = src.loopState === 'running' || src.loopState === 'paused' || src.loopState === 'stopping';
-  // mcpOnly: the user's own session is the agent. A presence lock here is the
-  // MCP bridge, not a loop to join. A loop they started on purpose still wins,
-  // and a removed agent is still removed.
-  if (src.settings.mcpOnly === true && setup === 'folder' && !loopActive && out.statusLabel !== 'Removed') {
+  // mcpOnly: the user's own session is the agent. A loop they started on purpose
+  // still wins, and a removed agent is still removed. A fresh ws-presence.lock is
+  // never the MCP bridge (mcp-operate does not write it): only a loop does — in a
+  // terminal, the AutoDev app or another window — so that "Online elsewhere"
+  // stays, with its presence timer and the disconnect warning.
+  if (src.settings.mcpOnly === true && setup === 'folder' && !loopActive && !out.onlineElsewhere && out.statusLabel !== 'Removed') {
     const who = mcpCharacterName({
       agentName: out.agentName,
       sessionName: src.settings.sessionName,

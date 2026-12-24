@@ -186,12 +186,11 @@ test('settings.json wsUrl (autodev connect, pasted invite)', () => {
   assertNoToken(conn, key);
 });
 
-test('mcpOnly: connected via MCP with no loop, even when a presence lock looks live', () => {
+test('mcpOnly: connected via MCP with no loop', () => {
   const now = 5_000_000;
   const conn = resolveOfficeConnection(sources({
     settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), mcpOnly: true, sessionName: 'Ada' },
     now,
-    presence: { pid: 4242, slug: 'bob', ts: now - 10_000, alive: true },
   }));
   assert.equal(conn.viaMcp, true);
   assert.equal(conn.status, 'unknown');
@@ -199,6 +198,27 @@ test('mcpOnly: connected via MCP with no loop, even when a presence lock looks l
   assert.equal(conn.statusHint, 'Connected as Ada via MCP (no loop)');
   assert.equal(conn.onlineElsewhere, false);
   assert.equal(conn.presenceUntil, undefined);
+  // A stale lock is no loop either.
+  const stale = resolveOfficeConnection(sources({
+    settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), mcpOnly: true },
+    now,
+    presence: { pid: 4242, slug: 'bob', ts: now - 95_000, alive: true },
+  }));
+  assert.equal(stale.viaMcp, true);
+});
+
+test('mcpOnly: a live presence lock is a loop elsewhere (the bridge never writes it), not "no loop"', () => {
+  const now = 5_000_000;
+  const conn = resolveOfficeConnection(sources({
+    settings: { wsUrl: wsUrl('app.pixeloffice.org', token(), 'bob'), mcpOnly: true, sessionName: 'Ada' },
+    now,
+    presence: { pid: 4242, slug: 'bob', ts: now - 10_000, alive: true },
+  }));
+  assert.equal(conn.viaMcp, undefined);
+  assert.equal(conn.status, 'online');
+  assert.equal(conn.onlineElsewhere, true);
+  assert.ok(conn.presenceUntil && conn.presenceUntil > now);
+  assert.doesNotMatch(conn.statusHint ?? '', /no loop/);
 });
 
 test('mcpOnly uses the endpoint when the folder has no display name', () => {
