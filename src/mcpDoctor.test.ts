@@ -31,6 +31,7 @@ import {
   repairedNote,
   renderMcpDoctorBody,
   resetMcpDoctorForTests,
+  requireEsmLaunchOptions,
   resolveAutodevCli,
   runMcpDoctor,
   scrubDoctorText,
@@ -976,6 +977,68 @@ test('a hung bundled check is killed, and the repair modal is once per finding',
   assert.equal(fixed.prompt, false);
   assert.equal(fixed.key, '');
   assert.equal(repairPromptDecision('', '/work', repairable).prompt, true);
+});
+
+test('require(esm) is enabled only for a host Node that still needs the flag', () => {
+  assert.equal(requireEsmLaunchOptions('20.18.3', undefined, undefined), '--experimental-require-module');
+  assert.equal(
+    requireEsmLaunchOptions('20.18.3', undefined, '--max-old-space-size=512'),
+    '--max-old-space-size=512 --experimental-require-module',
+  );
+  assert.equal(requireEsmLaunchOptions('20.18.3', undefined, '--experimental-require-module'), '--experimental-require-module');
+  assert.equal(requireEsmLaunchOptions('20.18.3', undefined, '--no-experimental-require-module'), '--no-experimental-require-module');
+  assert.equal(requireEsmLaunchOptions('22.11.0', false, undefined), '--experimental-require-module');
+  assert.equal(requireEsmLaunchOptions('20.19.0', true, undefined), undefined);
+  assert.equal(requireEsmLaunchOptions('22.12.0', true, 'existing'), 'existing');
+  assert.equal(requireEsmLaunchOptions('22.24.0', true, undefined), undefined);
+  assert.equal(requireEsmLaunchOptions('18.20.8', undefined, undefined), undefined);
+});
+
+test('VS Code 1.99 Node launches the on-disk CLI with require(esm) enabled', async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const exec = ((_c: string, _a: string[], o: { env: Record<string, unknown> }, cb: (e: unknown, out: string, err: string) => void) => {
+    seen.push(o.env); setTimeout(() => cb(null, JSON.stringify({ status: 'ok', entries: [], findings: [] }), ''), 0); return { pid: 1 };
+  }) as unknown as typeof execFile;
+  await runMcpDoctor(dir, { force: true }, {
+    execFile: exec, electron: true, execPath: '/opt/code/code', inProcessFallback: false,
+    nodeVersion: '20.18.3', requireModule: false,
+    resolve: () => ({ cmd: '/opt/code/code', prefix: ['/b/autodev.js'], via: 'bundled' as const }),
+    env: { PATH: '/usr/bin', NODE_OPTIONS: '--max-old-space-size=512' },
+  });
+  assert.equal(seen[0]?.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(seen[0]?.NODE_OPTIONS, '--max-old-space-size=512 --experimental-require-module');
+});
+
+test('a current Node does not add a require(esm) flag', async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const exec = ((_c: string, _a: string[], o: { env: Record<string, unknown> }, cb: (e: unknown, out: string, err: string) => void) => {
+    seen.push(o.env); setTimeout(() => cb(null, JSON.stringify({ status: 'ok', entries: [], findings: [] }), ''), 0); return { pid: 1 };
+  }) as unknown as typeof execFile;
+  await runMcpDoctor(dir, { force: true }, {
+    execFile: exec, electron: true, execPath: '/opt/code/code', inProcessFallback: false,
+    nodeVersion: '22.24.0', requireModule: true,
+    resolve: () => ({ cmd: '/opt/code/code', prefix: ['/b/autodev.js'], via: 'bundled' as const }),
+    env: { PATH: '/usr/bin' },
+  });
+  assert.equal(seen[0]?.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(seen[0]?.NODE_OPTIONS, undefined);
+});
+
+test('ERR_REQUIRE_ESM from the on-disk CLI falls back to the bundled doctor', async () => {
+  const calls: Call[] = [];
+  let inProcessRuns = 0;
+  const result = await runMcpDoctor(dir, { force: true }, deps(fakeExec([
+    {
+      stderr: "Error [ERR_REQUIRE_ESM]: require() of ES Module /dep/domutils/dist/index.js from /dep/htmlparser2/dist/commonjs/index.js not supported.\n",
+      err: Object.assign(new Error('x'), { code: 1 }),
+    },
+  ], calls), {
+    inProcessFallback: true,
+    inProcess: async () => { inProcessRuns += 1; return OK_REPORT; },
+  }));
+  assert.equal(result.ok, true);
+  assert.equal(inProcessRuns, 1);
+  assert.equal(calls.length, 1);
 });
 
 test('inside Electron a node-run CLI gets ELECTRON_RUN_AS_NODE', async () => {

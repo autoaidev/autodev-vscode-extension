@@ -126,6 +126,13 @@ export interface DoctorDeps {
   /** Running inside Electron (VS Code). Default: !!process.versions.electron. */
   electron?: boolean;
   fileExists?: (p: string) => boolean;
+  /**
+   * Node version of the process that runs a script (`execPath`).
+   * Default: this process. Tests use it to stand in for an older extension host.
+   */
+  nodeVersion?: string;
+  /** Whether that Node can already require() an ES module. Default: this process. */
+  requireModule?: boolean;
 }
 
 type Finding = { status?: unknown; reason?: unknown; fix?: unknown; command?: unknown; repairable?: unknown };
@@ -596,11 +603,48 @@ function cliEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * Node options so a host that predates default require(esm) can load domutils 4.
+ * The flag exists on Node 20.17–20.18 and 22.0–22.11. 20.19+ and 22.12+ already
+ * require() an ES module, and an explicit disable is left alone.
+ * Returns the existing value when nothing should change.
+ */
+export function requireEsmLaunchOptions(
+  nodeVersion: string,
+  requireModule: boolean | undefined,
+  nodeOptions: string | undefined,
+): string | undefined {
+  if (requireModule === true) { return nodeOptions; }
+  const match = /^v?(\d+)\.(\d+)/.exec(nodeVersion);
+  if (!match) { return nodeOptions; }
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const needsFlag = (major === 20 && minor >= 17 && minor < 19) || (major === 22 && minor < 12);
+  if (!needsFlag) { return nodeOptions; }
+  const current = nodeOptions ?? '';
+  if (/--no-experimental-require-module|--no-require-module/.test(current)) { return nodeOptions; }
+  if (/(^|\s)--(experimental-require-module|require-module)(\s|$)/.test(current)) { return nodeOptions; }
+  const flag = '--experimental-require-module';
+  return current ? `${current} ${flag}` : flag;
+}
+
 /** Inside VS Code, process.execPath is Electron: without ELECTRON_RUN_AS_NODE it starts VS Code, not node. */
 function nodeEnv(cmd: string, deps: DoctorDeps): NodeJS.ProcessEnv {
   const env = cliEnv(deps.env ?? process.env);
+  const execPath = deps.execPath ?? process.execPath;
   const electron = deps.electron ?? !!process.versions.electron;
-  if (electron && cmd === (deps.execPath ?? process.execPath)) { env.ELECTRON_RUN_AS_NODE = '1'; }
+  if (electron && cmd === execPath) { env.ELECTRON_RUN_AS_NODE = '1'; }
+  // Only the extension host's own Node runs a script from this install.
+  // A PATH `autodev` is a different binary and keeps its own module tree.
+  if (cmd === execPath) {
+    const features = process.features as { require_module?: boolean };
+    const next = requireEsmLaunchOptions(
+      deps.nodeVersion ?? process.versions.node,
+      deps.requireModule ?? features.require_module,
+      env.NODE_OPTIONS,
+    );
+    if (next !== undefined && next !== env.NODE_OPTIONS) { env.NODE_OPTIONS = next; }
+  }
   return env;
 }
 
@@ -775,6 +819,12 @@ function isUnavailable(stderr: string, stdout: string): boolean {
   return /unknown command|unknown option|too many arguments/i.test(`${stderr}\n${stdout}`);
 }
 
+function couldNotRequireEsm(stderr: string, stdout: string): boolean {
+  // domutils 4 is ESM-only. A host Node without require(esm) exits here
+  // before printing a doctor report. The bundled check can still answer.
+  return /ERR_REQUIRE_ESM/.test(`${stderr}\n${stdout}`);
+}
+
 /** Stdout that is exactly one doctor JSON object (still streaming otherwise). */
 function completeDoctorStdout(out: string): unknown | undefined {
   const trimmed = out.trim();
@@ -857,6 +907,10 @@ function spawnDoctor(
         }
         if (isUnavailable(errText, out)) {
           finish({ ok: false, unavailable: true, error: 'This AutoDev CLI has no MCP check yet (it needs a newer CLI).' });
+          return;
+        }
+        if (couldNotRequireEsm(errText, out)) {
+          finish({ ok: false, unavailable: true, error: 'This AutoDev CLI could not be started.' });
           return;
         }
         // EINVAL: Node refuses a .cmd/.bat without a shell. ENOENT: the file vanished.
