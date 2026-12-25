@@ -4,8 +4,8 @@ import * as assert from 'node:assert/strict';
 import { execFileSync } from 'child_process';
 import { randomBytes } from 'crypto';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { makeTmp } from './testTmp.ts';
 import { applyWsUrl } from 'autodev-cli/connect';
 import { loadSettingsForRoot } from 'autodev-cli/core/settingsLoader';
 import { officeSecretKey, OFFICE_SLUG_STATE_KEY, type OfficeToken } from './oauthClient.ts';
@@ -40,14 +40,11 @@ function ctx(): OAuthWorkspaceContext & { secretsMap: Map<string, string>; state
   };
 }
 
-const roots: string[] = [];
 function makeRoot(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-disconnect-'));
+  const root = makeTmp('autodev-disconnect-');
   execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
-  roots.push(root);
   return root;
 }
-test.after(() => { for (const r of roots) { fs.rmSync(r, { recursive: true, force: true }); } });
 
 function rawSettings(root: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(path.join(root, '.autodev', 'settings.json'), 'utf8')) as Record<string, unknown>;

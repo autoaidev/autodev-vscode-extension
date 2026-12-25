@@ -23,6 +23,7 @@
     "node_modules",
     ".vscode-test",
     "src/**/*.test.ts",
-    "src/oauthTestHome.ts"
+    "src/oauthTestHome.ts",
+    "src/testTmp.ts"
   ]
 }

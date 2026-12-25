@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { makeTmp } from './testTmp.ts';
 import { applyWsUrl } from 'autodev-cli/connect';
 import { remoteCatalogEntry, remoteServerSpec } from 'autodev-cli/core/mcpCatalog';
 import { loadProjectUserMcp, saveProjectUserMcp } from 'autodev-cli/core/projectMcp';
@@ -83,7 +84,7 @@ function sharedVault(): { context: () => OAuthWorkspaceContext; hasSecret: (key:
 }
 
 function makeRoot(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-oauth-ws-'));
+  const root = makeTmp('autodev-oauth-ws-');
   execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
   return root;
 }
@@ -136,15 +137,7 @@ function assertBearerFilesIgnored(root: string, bearer: string): string[] {
 
 test('cross-workspace OAuth isolation', { timeout: 120_000 }, async (t) => {
   const vault = sharedVault();
-  const roots: string[] = [];
-  const root = (): string => {
-    const dir = makeRoot();
-    roots.push(dir);
-    return dir;
-  };
-  t.after(() => {
-    for (const dir of roots) { fs.rmSync(dir, { recursive: true, force: true }); }
-  });
+  const root = (): string => makeRoot();
 
   await t.test('office inject writes only the root that ran Connect', async () => {
     const tokenA = freshToken();
