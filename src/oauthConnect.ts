@@ -1,23 +1,37 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as vscode from 'vscode';
+import {
+  ALREADY_CONNECTED_MESSAGE as alreadyConnectedMessage,
+  CALLBACK_PENDING_MAX_AGE_MS as callbackPendingMaxAgeMs,
+  exchangeClaimedAuthorization,
+  joinPendingRecord,
+  OAuthCallbackFailed,
+  type PendingAuthorization,
+  PendingCallbackSession,
+  serializePendingMeta,
+  serializePendingSecret,
+  vetoStoredPending,
+  withExclusiveLock,
+  type DispatchOutcome,
+  type TokenExchangeResult,
+} from './oauthCallbackGuard';
 import {
   CallbackResult,
   chooseRedirect,
-  finishFromCallback,
   isAllowedRedirectUri,
-  isTrustedTokenEndpoint,
   issuerOrigin,
   listenForLoopbackCallback,
   MemoryPendingAuth,
   MemoryToken,
   OfficeToken,
-  OAUTH_CLIENT_ID as oauthClientId,
   OAuthProtocolError,
   OAuthScope,
-  PendingAuth,
   PENDING_TTL_MS as pendingTtlMs,
   redactOAuthText,
   runOAuthSignIn,
   safeDisplayLabel,
+  startAuth,
   WEB_CONNECT_UNSUPPORTED,
   type LoopbackHandle,
   type RedirectChoice,
@@ -40,26 +54,35 @@ export {
 
 // One in-flight browser sign-in. The vscode:// URI handler delivers the
 // redirect; loopback delivers itself. A second sign-in cancels the first.
+//
+// An IDE redirect is exchanged once. The completion page opens the callback
+// and also offers "Open again", and a second presentation of the same
+// authorization code revokes the key (RFC 6749 §4.1.2). Pending state is
+// forgotten before the token request; a repeat is an info message.
 
 const PENDING_STATE_KEY = 'autodev.oauth.pending';
 const PENDING_SECRET_KEY = 'autodev.oauth.verifier';
+/** Shared by every window of this user so only one of them can redeem a code. */
+const PENDING_LOCK_PATH = join(tmpdir(), 'autodev-vscode-oauth-pending.lock');
 
-interface PersistedPending {
-  state: string;
-  redirectUri: string;
-  clientId: string;
-  scope: OAuthScope;
-  tokenUrl: string;
-  createdAt: number;
-  workspaceRoot: string;
-  /** Card mode that started it, so a retry after a reload repeats the same flow. */
-  mode?: SignInMode;
+function withPendingLock<T>(work: () => Promise<T>): Promise<T> {
+  return withExclusiveLock(PENDING_LOCK_PATH, work);
 }
 
-interface Waiter {
+/** The redirect was ignored. The handler already told the user. */
+class QuietCallbackIgnore extends Error {
+  constructor() {
+    super(alreadyConnectedMessage);
+    this.name = 'QuietCallbackIgnore';
+  }
+}
+
+interface IdeWaiter {
   state: string;
-  resolve: (callback: CallbackResult) => void;
+  signal: AbortSignal;
+  resolve: (result: TokenExchangeResult) => void;
   reject: (err: Error) => void;
+  disarm: () => void;
 }
 
 export interface OAuthDeps {
@@ -67,7 +90,7 @@ export interface OAuthDeps {
   onConnected: () => void;
 }
 
-let waiter: Waiter | undefined;
+let ideWaiter: IdeWaiter | undefined;
 let deps: OAuthDeps | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
 let signInGeneration = 0;
@@ -75,22 +98,53 @@ let signInInFlight = false;
 let activeLoopback: LoopbackHandle | undefined;
 let activeAbort: AbortController | undefined;
 let activeMode: SignInMode | undefined;
-let persistChain: Promise<void> = Promise.resolve();
 
-function enqueuePersist(work: () => Promise<void>): Promise<void> {
-  const run = persistChain.then(work, work);
-  persistChain = run.then(() => undefined, () => undefined);
-  return run;
+function openWorkspaceRoots(): readonly string[] {
+  return (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
 }
 
-/** Remembers the last `put` so the VS Code layer can persist the verifier. */
-class RememberingPending extends MemoryPendingAuth {
-  last: PendingAuth | undefined;
-  override put(pending: PendingAuth): void {
-    super.put(pending);
-    this.last = pending;
-  }
+async function readPending(context: vscode.ExtensionContext | undefined): Promise<PendingAuthorization | undefined> {
+  if (!context) { return undefined; }
+  let meta: unknown;
+  try { meta = context.globalState.get(PENDING_STATE_KEY); } catch { meta = undefined; }
+  let secret: string | undefined;
+  try { secret = await context.secrets.get(PENDING_SECRET_KEY); } catch { secret = undefined; }
+  return joinPendingRecord(meta, secret);
 }
+
+async function writePending(context: vscode.ExtensionContext | undefined, pending: PendingAuthorization): Promise<void> {
+  if (!context) { throw new OAuthProtocolError('Sign-in could not store its verifier.'); }
+  await context.globalState.update(PENDING_STATE_KEY, serializePendingMeta(pending));
+  await context.secrets.store(PENDING_SECRET_KEY, serializePendingSecret(pending));
+}
+
+async function deletePending(context: vscode.ExtensionContext | undefined): Promise<void> {
+  if (!context) { return; }
+  await context.globalState.update(PENDING_STATE_KEY, undefined);
+  try { await context.secrets.delete(PENDING_SECRET_KEY); } catch { /* already gone */ }
+}
+
+const callbackSession = new PendingCallbackSession(
+  {
+    read: () => withPendingLock(() => readPending(extensionContext)),
+    write: (pending) => withPendingLock(() => writePending(extensionContext, pending)),
+    delete: () => withPendingLock(() => deletePending(extensionContext)),
+    claim: (state) => withPendingLock(async () => {
+      const current = await readPending(extensionContext);
+      if (!current || current.state !== state) { return undefined; }
+      await deletePending(extensionContext);
+      return current;
+    }),
+    putBack: (pending) => withPendingLock(async () => {
+      const current = await readPending(extensionContext);
+      if (current && current.state !== pending.state) { return false; }
+      await writePending(extensionContext, pending);
+      return true;
+    }),
+  },
+  () => Date.now(),
+  (pending) => vetoStoredPending(pending, openWorkspaceRoots()),
+);
 
 export function registerOAuthUriHandler(
   context: vscode.ExtensionContext,
@@ -117,45 +171,56 @@ function callbackFromQuery(query: string): CallbackResult {
 }
 
 export function deliverOAuthCallback(callback: CallbackResult): void {
-  if (waiter && callback.state === waiter.state) {
-    const current = waiter;
-    waiter = undefined;
-    current.resolve(callback);
-    return;
+  const signal = activeAbort?.signal;
+  const outcome = callbackSession.dispatch(callback, (pending, claimed) => (
+    exchangeClaimedAuthorization({
+      pending,
+      callback: claimed,
+      signal,
+      now: Date.now(),
+    }).catch((err: unknown) => {
+      if (signal?.aborted) {
+        throw new OAuthProtocolError('Sign-in cancelled.', 'access_denied');
+      }
+      throw err;
+    })
+  ));
+  // Admission is synchronous. Disarm only once this state is the one in
+  // flight, so a repeat delivery cannot time the real sign-in out.
+  if (callback.state && ideWaiter?.state === callback.state && callbackSession.holds(callback.state)) {
+    ideWaiter.disarm();
   }
-  if (!waiter && callback.state && !signInInFlight) {
-    void resumePersistedSignIn(callback);
-  }
+  void settleIdeCallback(outcome, callback.state);
 }
 
-function armWaiter(state: string, signal: AbortSignal): Promise<CallbackResult> {
-  if (waiter) {
-    waiter.reject(new OAuthProtocolError('Sign-in cancelled because a new one started.', 'access_denied'));
-    waiter = undefined;
+function armIdeExchange(state: string, signal: AbortSignal): Promise<TokenExchangeResult> {
+  if (ideWaiter) {
+    ideWaiter.reject(new OAuthProtocolError('Sign-in cancelled because a new one started.', 'access_denied'));
+    ideWaiter = undefined;
   }
   return new Promise((resolve, reject) => {
+    let settled = false;
     const timer = setTimeout(() => {
-      if (waiter?.state === state) { waiter = undefined; }
-      reject(new OAuthProtocolError('Sign-in timed out.'));
-    }, pendingTtlMs);
-    const onAbort = (): void => {
+      if (callbackSession.holds(state)) { return; }
+      finish(() => reject(new OAuthProtocolError('Sign-in timed out.')));
+    }, callbackPendingMaxAgeMs);
+    function finish(run: () => void): void {
+      if (settled) { return; }
+      settled = true;
       clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
-      if (waiter?.state === state) { waiter = undefined; }
-      reject(new OAuthProtocolError('Sign-in cancelled.', 'access_denied'));
-    };
-    waiter = {
+      if (ideWaiter?.state === state) { ideWaiter = undefined; }
+      run();
+    }
+    function onAbort(): void {
+      finish(() => reject(new OAuthProtocolError('Sign-in cancelled.', 'access_denied')));
+    }
+    ideWaiter = {
       state,
-      resolve: (callback) => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-        resolve(callback);
-      },
-      reject: (err) => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
+      signal,
+      resolve: (result) => finish(() => resolve(result)),
+      reject: (err) => finish(() => reject(err)),
+      disarm: () => clearTimeout(timer),
     };
     if (signal.aborted) {
       onAbort();
@@ -165,40 +230,70 @@ function armWaiter(state: string, signal: AbortSignal): Promise<CallbackResult> 
   });
 }
 
-async function persistPending(
-  context: vscode.ExtensionContext,
-  pending: PendingAuth,
-  workspaceRoot: string,
-  generation: number,
-  mode: SignInMode,
-): Promise<void> {
-  await enqueuePersist(async () => {
-    if (generation !== signInGeneration) { return; }
-    const stored: PersistedPending = {
-      state: pending.state,
-      redirectUri: pending.redirectUri,
-      clientId: pending.clientId,
-      scope: pending.scope,
-      tokenUrl: pending.tokenUrl,
-      createdAt: pending.createdAt,
-      workspaceRoot,
-      mode,
-    };
-    await context.globalState.update(PENDING_STATE_KEY, stored);
-    if (generation !== signInGeneration) { return; }
-    await context.secrets.store(PENDING_SECRET_KEY, JSON.stringify({
-      state: pending.state,
-      codeVerifier: pending.codeVerifier,
-    }));
-  });
-}
-
-async function clearPersisted(context: vscode.ExtensionContext, generation: number): Promise<void> {
-  await enqueuePersist(async () => {
-    if (generation !== signInGeneration) { return; }
-    await context.globalState.update(PENDING_STATE_KEY, undefined);
-    try { await context.secrets.delete(PENDING_SECRET_KEY); } catch { /* already gone */ }
-  });
+async function settleIdeCallback(outcomePromise: Promise<DispatchOutcome>, state: string | undefined): Promise<void> {
+  let outcome: DispatchOutcome;
+  try {
+    outcome = await outcomePromise;
+  } catch (err) {
+    const message = err instanceof Error ? redactOAuthText(err.message) : 'Sign-in failed.';
+    outcome = { type: 'failed', message: `${message} Start Connect again.`, restored: false };
+  }
+  const waiter = state && ideWaiter?.state === state ? ideWaiter : undefined;
+  if (outcome.type === 'ignored') {
+    vscode.window.showInformationMessage(`AutoDev: ${outcome.message}`);
+    if (waiter && outcome.reason !== 'consumed') {
+      waiter.reject(new QuietCallbackIgnore());
+    }
+    return;
+  }
+  if (outcome.type === 'rejected') {
+    vscode.window.showWarningMessage(`AutoDev: ${outcome.message}`);
+    waiter?.reject(new OAuthCallbackFailed(outcome.message, undefined, outcome.keepPending));
+    return;
+  }
+  if (outcome.type === 'failed') {
+    if (outcome.oauthError === 'access_denied') {
+      waiter?.reject(new OAuthProtocolError('Sign-in cancelled.', 'access_denied'));
+      if (!waiter && !signInInFlight) {
+        vscode.window.showInformationMessage('AutoDev: Sign-in cancelled.');
+      }
+      return;
+    }
+    vscode.window.showErrorMessage(`AutoDev: ${outcome.message}`);
+    if (waiter) {
+      waiter.reject(new OAuthCallbackFailed(outcome.message, outcome.oauthError, outcome.restored));
+    } else if (!signInInFlight && outcome.pending) {
+      const mode: SignInMode = isSignInMode(outcome.pending.mode)
+        ? outcome.pending.mode
+        : (outcome.pending.scope === 'memory' ? 'memory' : 'office');
+      emitSignIn(mode, 'failed', outcome.message);
+      deps?.log(`OAuth sign-in failed: ${outcome.message}`);
+    }
+    return;
+  }
+  if (waiter) {
+    waiter.resolve(outcome.result);
+    return;
+  }
+  // No waiter: the editor was reopened, Connect was cancelled, or a new
+  // Connect started while this request was in flight. The code is already
+  // redeemed, so keep the key.
+  const next = deps;
+  const context = extensionContext;
+  if (!next || !context) { return; }
+  const mode: SignInMode = isSignInMode(outcome.pending.mode)
+    ? outcome.pending.mode
+    : (outcome.pending.scope === 'memory' ? 'memory' : 'office');
+  let issuer = '';
+  try { issuer = new URL(outcome.pending.tokenUrl).origin; } catch { return; }
+  try {
+    await reportConnected(next, outcome.result, outcome.pending.workspaceRoot, issuer, context, mode);
+  } catch (err) {
+    const message = err instanceof Error ? redactOAuthText(err.message) : 'Sign-in failed.';
+    emitSignIn(mode, 'failed', message);
+    next.log(`OAuth sign-in failed: ${message}`);
+    vscode.window.showErrorMessage(`AutoDev: ${message} Start Connect again.`);
+  }
 }
 
 async function reportConnected(
@@ -304,6 +399,9 @@ export async function startOAuthSignIn(
     await explainWebConnectUnsupported();
     return;
   }
+  // Let a redirect that is already exchanging finish and keep its key
+  // before this attempt replaces the pending sign-in.
+  await callbackSession.whenIdle();
   const generation = ++signInGeneration;
   const previousAbort = activeAbort;
   const previousLoop = activeLoopback;
@@ -323,7 +421,7 @@ export async function startOAuthSignIn(
   const title = scope === 'office' ? 'AutoDev: Sign in to Pixel Office…' : 'AutoDev: Sign in to SyntheticMem…';
   emitSignIn(mode, 'pending');
   let loopback: LoopbackHandle | undefined;
-  const remembering = new RememberingPending();
+  const pendingEpoch = callbackSession.begin();
   try {
     if (previousLoop) { await previousLoop.close(); }
     await vscode.window.withProgress(
@@ -343,47 +441,67 @@ export async function startOAuthSignIn(
         const redirectUri = await redirectUriForChoice(choice, loopback);
         const origin = issuerOrigin(issuer);
         next.log(`OAuth sign-in started (scope=${scope}, redirect=${choice.kind}, issuer=${origin})`);
-        const result = await runOAuthSignIn({
-          scope,
-          issuer: origin,
-          redirectUri,
-          pending: remembering,
-          signal: abort.signal,
-          armWaiter: (state, signal) => {
-            if (!stillCurrent()) {
-              return Promise.reject(new OAuthProtocolError('Sign-in cancelled.', 'access_denied'));
-            }
-            if (loopback) {
+        const result = choice.kind === 'loopback'
+          ? await runOAuthSignIn({
+            scope,
+            issuer: origin,
+            redirectUri,
+            pending: new MemoryPendingAuth(),
+            signal: abort.signal,
+            armWaiter: (state, signal) => {
+              if (!stillCurrent()) {
+                return Promise.reject(new OAuthProtocolError('Sign-in cancelled.', 'access_denied'));
+              }
+              if (!loopback) {
+                return Promise.reject(new OAuthProtocolError('Sign-in could not listen on 127.0.0.1.'));
+              }
               loopback.expect(state);
               return withSignInDeadline(loopback.wait(signal));
-            }
-            return armWaiter(state, signal);
-          },
-          open: async (authorizeUrl) => {
-            if (!stillCurrent() || abort.signal.aborted) {
-              throw new OAuthProtocolError('Sign-in cancelled.', 'access_denied');
-            }
-            const state = new URL(authorizeUrl).searchParams.get('state') ?? '';
-            if (remembering.last && remembering.last.state === state) {
-              await persistPending(context, remembering.last, root, generation, mode);
-            }
-            if (!stillCurrent() || abort.signal.aborted) {
-              throw new OAuthProtocolError('Sign-in cancelled.', 'access_denied');
-            }
-            const opened = await vscode.env.openExternal(vscode.Uri.parse(authorizeUrl));
-            if (!opened) { throw new OAuthProtocolError('Could not open the browser for sign-in.'); }
-          },
-        });
-        if (!stillCurrent()) { return; }
-        await clearPersisted(context, generation);
+            },
+            open: async (authorizeUrl) => {
+              if (!stillCurrent() || abort.signal.aborted) {
+                throw new OAuthProtocolError('Sign-in cancelled.', 'access_denied');
+              }
+              const opened = await vscode.env.openExternal(vscode.Uri.parse(authorizeUrl));
+              if (!opened) { throw new OAuthProtocolError('Could not open the browser for sign-in.'); }
+            },
+          })
+          : await runIdeSignIn({
+            scope,
+            origin,
+            redirectUri,
+            root,
+            mode,
+            abort,
+            epoch: pendingEpoch,
+            stillCurrent,
+          });
         if (!stillCurrent()) { return; }
         await reportConnected(next, result, root, origin, context, mode);
       },
     );
   } catch (err) {
     if (!stillCurrent()) { return; }
-    await clearPersisted(context, generation).catch(() => undefined);
+    if (err instanceof QuietCallbackIgnore) {
+      emitSignIn(mode, 'idle');
+      return;
+    }
+    const keepPending = err instanceof OAuthCallbackFailed && err.keepPending;
+    if (!keepPending) {
+      await callbackSession.clear(pendingEpoch).catch(() => undefined);
+    }
     if (!stillCurrent()) { return; }
+    if (err instanceof OAuthCallbackFailed) {
+      // The redirect handler already showed the toast.
+      if (err.oauthError === 'access_denied') {
+        emitSignIn(mode, 'cancelled', 'Sign-in cancelled.');
+        next.log('OAuth sign-in cancelled');
+        return;
+      }
+      emitSignIn(mode, 'failed', err.message);
+      next.log(`OAuth sign-in failed: ${err.message}`);
+      return;
+    }
     const cancelled = (err instanceof OAuthProtocolError && err.oauthError === 'access_denied')
       || abort.signal.aborted;
     const message = err instanceof Error ? redactOAuthText(err.message) : 'Sign-in failed.';
@@ -404,80 +522,47 @@ export async function startOAuthSignIn(
   }
 }
 
-/** Finish a redirect that arrived after the window reloaded (URI handler only). */
-async function resumePersistedSignIn(callback: CallbackResult): Promise<void> {
-  const context = extensionContext;
-  const next = deps;
-  if (!context || !next || !callback.state || signInInFlight) { return; }
-  const generation = signInGeneration;
-  const stored = context.globalState.get<PersistedPending>(PENDING_STATE_KEY);
-  if (!stored || stored.state !== callback.state) { return; }
-  if (generation !== signInGeneration || signInInFlight) { return; }
-  const expired = Date.now() - stored.createdAt >= pendingTtlMs;
-  const scopeOk = stored.scope === 'office' || stored.scope === 'memory';
-  const trusted = stored.clientId === oauthClientId
-    && scopeOk
-    && isAllowedRedirectUri(stored.redirectUri)
-    && isTrustedTokenEndpoint(stored.tokenUrl);
-  const roots = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
-  const rootOk = roots.includes(stored.workspaceRoot);
-  const mode: SignInMode = isSignInMode(stored.mode) ? stored.mode : (stored.scope === 'memory' ? 'memory' : 'office');
-  if (expired || !trusted || !rootOk) {
-    if (generation !== signInGeneration) { return; }
-    await clearPersisted(context, generation);
-    if (generation !== signInGeneration) { return; }
-    if (expired) {
-      emitSignIn(mode, 'failed', 'Sign-in expired. Try again.');
-      vscode.window.showWarningMessage('AutoDev: Sign-in expired. Try again.');
-    } else if (!rootOk) {
-      vscode.window.showWarningMessage('AutoDev: Open the workspace this sign-in started in, then try again.');
-    } else {
-      emitSignIn(mode, 'failed', 'Saved sign-in was not usable. Try again.');
-      vscode.window.showWarningMessage('AutoDev: Saved sign-in was not usable. Try again.');
-    }
-    return;
-  }
-  let secret: { state?: string; codeVerifier?: string } | undefined;
-  try {
-    const raw = await context.secrets.get(PENDING_SECRET_KEY);
-    secret = raw ? JSON.parse(raw) as { state?: string; codeVerifier?: string } : undefined;
-  } catch {
-    secret = undefined;
-  }
-  if (generation !== signInGeneration || signInInFlight) { return; }
-  if (!secret?.codeVerifier || secret.state !== stored.state) { return; }
-  const pending = new MemoryPendingAuth();
-  pending.put({
-    state: stored.state,
-    codeVerifier: secret.codeVerifier,
-    redirectUri: stored.redirectUri,
-    clientId: stored.clientId,
-    scope: stored.scope,
-    tokenUrl: stored.tokenUrl,
-    createdAt: stored.createdAt,
+async function runIdeSignIn(args: {
+  scope: OAuthScope;
+  origin: string;
+  redirectUri: string;
+  root: string;
+  mode: SignInMode;
+  abort: AbortController;
+  epoch: number;
+  stillCurrent: () => boolean;
+}): Promise<TokenExchangeResult> {
+  const started = startAuth({
+    scope: args.scope,
+    issuer: args.origin,
+    redirectUri: args.redirectUri,
   });
+  const done = armIdeExchange(started.state, args.abort.signal);
+  void done.catch(() => undefined);
   try {
-    const result = await finishFromCallback({
-      pending,
-      callback,
-      expectedState: stored.state,
-      now: Date.now(),
-    });
-    if (generation !== signInGeneration || signInInFlight) { return; }
-    await clearPersisted(context, generation);
-    await reportConnected(next, result, stored.workspaceRoot, new URL(stored.tokenUrl).origin, context, mode);
-  } catch (err) {
-    if (generation !== signInGeneration || signInInFlight) { return; }
-    await clearPersisted(context, generation);
-    const message = err instanceof Error ? redactOAuthText(err.message) : 'Sign-in failed.';
-    if (err instanceof OAuthProtocolError && err.oauthError === 'access_denied') {
-      emitSignIn(mode, 'cancelled', 'Sign-in cancelled.');
-      vscode.window.showInformationMessage('AutoDev: Sign-in cancelled.');
-      return;
+    await callbackSession.remember({
+      state: started.state,
+      codeVerifier: started.codeVerifier,
+      startedAt: started.createdAt,
+      redirectUri: started.redirectUri,
+      clientId: started.clientId,
+      scope: started.scope,
+      tokenUrl: started.tokenUrl,
+      workspaceRoot: args.root,
+      mode: args.mode,
+    }, args.epoch);
+    if (!args.stillCurrent() || args.abort.signal.aborted) {
+      throw new OAuthProtocolError('Sign-in cancelled.', 'access_denied');
     }
-    emitSignIn(mode, 'failed', message);
-    next.log(`OAuth sign-in failed: ${message}`);
-    vscode.window.showErrorMessage(`AutoDev: ${message}`);
+    const opened = await vscode.env.openExternal(vscode.Uri.parse(started.authorizeUrl));
+    if (!opened) { throw new OAuthProtocolError('Could not open the browser for sign-in.'); }
+    return await done;
+  } catch (err) {
+    if (ideWaiter?.state === started.state) {
+      const wrapped = err instanceof Error ? err : new OAuthProtocolError('Sign-in failed.');
+      ideWaiter.reject(wrapped);
+    }
+    throw err;
   }
 }
 

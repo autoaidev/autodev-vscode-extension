@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## Unreleased
+
+### Fixed
+- **A repeated OAuth redirect no longer signs you out.** The browser page that finishes Connect opens the editor on its own and also offers Open again. The sign-in service treats a second use of that code as a replay and revokes the key it just issued. The editor now exchanges the code only while that sign-in is still pending, takes the pending record before the token request, and ignores a repeated, unknown, or expired redirect. A second window cannot redeem the same code. If the token request never reaches the service, Open again can try the same code once. A key the service already issued is kept if Connect is started again while that request is still running. Any other failure asks you to start Connect again.
+
 ## [1.0.400] — 2026-12-23
 
 ### Changed

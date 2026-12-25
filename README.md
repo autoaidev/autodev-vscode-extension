@@ -350,7 +350,7 @@ Configure **Bot Token**, **Channel ID**, and **Allowed Owners** in Settings.
 
 ## Webhook / Office Integration
 
-**AutoDev: Connect** (the plug icon, or the Settings button **Sign in to Pixel Office**) opens the browser. You sign in, allow access, and the editor stores the agent connection. SyntheticMem uses the same sign-in from the hosted-memory panel (**Sign in**). Both use OAuth authorization code + PKCE against the public client `autodev-vscode` — there is no client secret in the extension. A self-hosted Pixel Office is a choice in that same menu. Pasting a setup URL or a `wss://` invite link still works.
+**AutoDev: Connect** (the plug icon, or the Settings button **Sign in to Pixel Office**) opens the browser. You sign in, allow access, and the editor stores the agent connection. SyntheticMem uses the same sign-in from the hosted-memory panel (**Sign in**). Both use OAuth authorization code + PKCE against the public client `autodev-vscode` — there is no client secret in the extension. The editor exchanges that sign-in code once. After you are connected, opening the editor again from the browser page does nothing — you can close the tab. A self-hosted Pixel Office is a choice in that same menu. Pasting a setup URL or a `wss://` invite link still works.
 
 Configure the office connection via **`wsUrl`** (which is parsed into `serverBaseUrl` + `serverApiKey`) or the individual **Server Base URL**, **API Key**, and **Webhook Slug** fields.
 
