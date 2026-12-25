@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -540,6 +540,30 @@ test('withExclusiveLock lets one critical section in at a time and replaces a st
     assert.equal(ran, true);
     await assert.rejects(stat(lockPath));
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a stale lock that cannot be removed gives up at the deadline instead of spinning', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'autodev-oauth-lock-'));
+  const lockDir = join(dir, 'ro');
+  try {
+    await mkdir(lockDir);
+    const lockPath = join(lockDir, 'pending.lock');
+    await writeFile(lockPath, 'someone else');
+    const old = new Date(Date.now() - 60_000);
+    await utimes(lockPath, old, old);
+    await chmod(lockDir, 0o555);
+    let ran = false;
+    await assert.rejects(
+      withExclusiveLock(lockPath, async () => { ran = true; }),
+      /Could not store the sign-in/,
+    );
+    assert.equal(ran, false);
+  } finally {
+    await chmod(lockDir, 0o755).catch(() => undefined);
     await rm(dir, { recursive: true, force: true });
   }
 });

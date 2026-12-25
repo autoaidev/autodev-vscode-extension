@@ -98,12 +98,14 @@ export async function withExclusiveLock<T>(lockPath: string, work: () => Promise
       } catch {
         stale = true;
       }
-      if (stale) {
-        await unlink(lockPath).catch(() => undefined);
-        continue;
-      }
       if (Date.now() > deadline) {
         throw new OAuthProtocolError('Could not store the sign-in. Start Connect again.');
+      }
+      if (stale) {
+        // unlink can fail (a lock owned by another user, a read-only dir).
+        // Fall through to the wait so this never spins without a deadline.
+        const removed = await unlink(lockPath).then(() => true, () => false);
+        if (removed) { continue; }
       }
       await new Promise((resolve) => setTimeout(resolve, 20));
       continue;

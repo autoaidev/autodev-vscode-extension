@@ -1,4 +1,6 @@
-import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import {
@@ -62,11 +64,35 @@ export {
 
 const PENDING_STATE_KEY = 'autodev.oauth.pending';
 const PENDING_SECRET_KEY = 'autodev.oauth.verifier';
-/** Shared by every window of this user so only one of them can redeem a code. */
-const PENDING_LOCK_PATH = join(tmpdir(), 'autodev-vscode-oauth-pending.lock');
+/**
+ * Per-user directory shared by every window of this profile. globalState and
+ * SecretStorage are cached per extension host, so a delete in one window is
+ * not visible in another right away; the claim marker below lives on disk.
+ */
+function pendingDir(): string {
+  const shared = extensionContext?.globalStorageUri?.fsPath;
+  if (shared) { return shared; }
+  let user = 'user';
+  try { user = String(userInfo().uid >= 0 ? userInfo().uid : userInfo().username); } catch { /* keep default */ }
+  return join(tmpdir(), `autodev-vscode-oauth-${user}`);
+}
 
-function withPendingLock<T>(work: () => Promise<T>): Promise<T> {
-  return withExclusiveLock(PENDING_LOCK_PATH, work);
+async function withPendingLock<T>(work: () => Promise<T>): Promise<T> {
+  const dir = pendingDir();
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  return withExclusiveLock(join(dir, 'oauth-pending.lock'), work);
+}
+
+function claimedMarkerPath(): string {
+  return join(pendingDir(), 'oauth-claimed');
+}
+
+function stateDigest(state: string): string {
+  return createHash('sha256').update(state).digest('hex');
+}
+
+async function readClaimedMarker(): Promise<string> {
+  try { return (await readFile(claimedMarkerPath(), 'utf8')).trim(); } catch { return ''; }
 }
 
 /** The redirect was ignored. The handler already told the user. */
@@ -130,8 +156,12 @@ const callbackSession = new PendingCallbackSession(
     write: (pending) => withPendingLock(() => writePending(extensionContext, pending)),
     delete: () => withPendingLock(() => deletePending(extensionContext)),
     claim: (state) => withPendingLock(async () => {
+      // Another window may still see the record in its cached globalState.
+      // The on-disk marker is the claim every window agrees on.
+      if (await readClaimedMarker() === stateDigest(state)) { return undefined; }
       const current = await readPending(extensionContext);
       if (!current || current.state !== state) { return undefined; }
+      await writeFile(claimedMarkerPath(), stateDigest(state), { mode: 0o600 });
       await deletePending(extensionContext);
       return current;
     }),
@@ -139,6 +169,9 @@ const callbackSession = new PendingCallbackSession(
       const current = await readPending(extensionContext);
       if (current && current.state !== pending.state) { return false; }
       await writePending(extensionContext, pending);
+      if (await readClaimedMarker() === stateDigest(pending.state)) {
+        await unlink(claimedMarkerPath()).catch(() => undefined);
+      }
       return true;
     }),
   },
