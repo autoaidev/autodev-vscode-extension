@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { randomBytes } from 'crypto';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { makeTmp } from './testTmp.ts';
 import { applyWsUrl } from 'autodev-cli/connect';
 import { remoteCatalogEntry, remoteServerSpec } from 'autodev-cli/core/mcpCatalog';
 import { saveProjectUserMcp } from 'autodev-cli/core/projectMcp';
@@ -94,13 +94,9 @@ function context(): OAuthWorkspaceContext & { secretsMap: Map<string, string>; s
   };
 }
 
-const tmpDirs: string[] = [];
 function tmpDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  tmpDirs.push(dir);
-  return dir;
+  return makeTmp(prefix);
 }
-test.after(() => { for (const dir of tmpDirs) { fs.rmSync(dir, { recursive: true, force: true }); } });
 
 // ── helpers ────────────────────────────────────────────────────────────────
 

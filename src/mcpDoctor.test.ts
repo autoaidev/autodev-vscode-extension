@@ -3,9 +3,9 @@
 // doctor, owns the timeout, and reuses an answer until the folder's MCP files
 // change or the user asks again. The panel offers Repair only for a repairable
 // finding and never turns a shell string from the report into a button.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { makeTmp } from './testTmp.ts';
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -38,8 +38,7 @@ import {
   summarizeDoctorReport,
 } from './mcpDoctor.ts';
 
-const dir = mkdtempSync(join(tmpdir(), 'autodev-mcp-doctor-'));
-process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+const dir = makeTmp('autodev-mcp-doctor-');
 
 const TOKEN = 'agt_' + 'abcdefghijklmnop';
 

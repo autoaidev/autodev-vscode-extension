@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { applyLoopResumeDefault, loadSettingsForRoot, SETTINGS_DEFAULTS } from 'autodev-cli/core/settingsLoader';
 import { autoStartFromSettings, clearOfficeMcpOptOut, keepExplicitMarker, noteResumeSessionChoice } from './settingsIntent.ts';
+import { makeTmp } from './testTmp.ts';
 
 function tmpRoot(settings?: Record<string, unknown>): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-ext-intent-'));
+  const root = makeTmp('autodev-ext-intent-');
   if (settings) {
     fs.mkdirSync(path.join(root, '.autodev'));
     fs.writeFileSync(path.join(root, '.autodev', 'settings.json'), JSON.stringify(settings, null, 2));

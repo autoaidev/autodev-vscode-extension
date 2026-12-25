@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as http from 'http';
-import * as os from 'os';
 import * as path from 'path';
+import { makeTmp } from './testTmp.ts';
 import { createHash } from 'crypto';
 import { PROJECT_GITIGNORE_ENTRIES } from 'autodev-cli/core/projectGitignore';
 import {
@@ -652,33 +652,29 @@ test('revoke posts the SyntheticMem token and client id and does not keep the to
 });
 
 test('credential copies are git-ignored and mode 0600', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autodev-oauth-'));
-  try {
-    const settingsDir = path.join(root, '.autodev');
-    fs.mkdirSync(settingsDir, { recursive: true });
-    const settings = path.join(settingsDir, 'settings.json');
-    fs.writeFileSync(settings, '{"wsUrl":"wss://example/ws?token=secret"}\n', { mode: 0o644 });
-    const mcp = path.join(root, '.mcp.json');
-    fs.writeFileSync(mcp, '{"mcpServers":{}}\n', { mode: 0o644 });
-    const grok = path.join(root, '.grok', 'config.toml');
-    fs.mkdirSync(path.dirname(grok), { recursive: true });
-    fs.writeFileSync(grok, 'bearer = "hidden"\n', { mode: 0o644 });
-    const added = ensureCredentialGitignore(root);
-    assert.ok(added.includes('.autodev/'));
-    assert.ok(added.includes('.mcp.json'));
-    assert.ok(added.includes('.grok/'));
-    assert.deepEqual(ensureCredentialGitignore(root), []);
-    const ignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
-    assert.match(ignore, /^\.autodev\/$/m);
-    assert.match(ignore, /^\.mcp\.json$/m);
-    assert.match(ignore, /^\.grok\/$/m);
-    chmodCredentialFiles(root);
-    assert.equal(fs.statSync(settings).mode & 0o777, 0o600);
-    assert.equal(fs.statSync(mcp).mode & 0o777, 0o600);
-    assert.equal(fs.statSync(grok).mode & 0o777, 0o600);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+  const root = makeTmp('autodev-oauth-');
+  const settingsDir = path.join(root, '.autodev');
+  fs.mkdirSync(settingsDir, { recursive: true });
+  const settings = path.join(settingsDir, 'settings.json');
+  fs.writeFileSync(settings, '{"wsUrl":"wss://example/ws?token=secret"}\n', { mode: 0o644 });
+  const mcp = path.join(root, '.mcp.json');
+  fs.writeFileSync(mcp, '{"mcpServers":{}}\n', { mode: 0o644 });
+  const grok = path.join(root, '.grok', 'config.toml');
+  fs.mkdirSync(path.dirname(grok), { recursive: true });
+  fs.writeFileSync(grok, 'bearer = "hidden"\n', { mode: 0o644 });
+  const added = ensureCredentialGitignore(root);
+  assert.ok(added.includes('.autodev/'));
+  assert.ok(added.includes('.mcp.json'));
+  assert.ok(added.includes('.grok/'));
+  assert.deepEqual(ensureCredentialGitignore(root), []);
+  const ignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
+  assert.match(ignore, /^\.autodev\/$/m);
+  assert.match(ignore, /^\.mcp\.json$/m);
+  assert.match(ignore, /^\.grok\/$/m);
+  chmodCredentialFiles(root);
+  assert.equal(fs.statSync(settings).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(mcp).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(grok).mode & 0o777, 0o600);
 });
 
 test('credential ignore list is the CLI projectGitignore list and covers every mcp add bearer file', () => {
