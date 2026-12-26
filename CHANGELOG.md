@@ -2,7 +2,14 @@
 
 All notable changes to AutoAIDev are documented here.
 
-## Unreleased
+## [1.0.401] — 2026-12-26
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.24 shared core.**
+  - Office-pushed MCP configs can carry `{"$cred": …}` placeholders, which are resolved through signed grants instead of shipping the secret in the push.
+  - The pushed-MCP safety check allows `docker -e NAME` (forwarding a variable by name).
+- **A folder connected with `autodev connect --mcp-only` no longer auto-starts a loop.** It is driven by your own MCP session, whatever `autoStartLoop` says. The status shows it is connected via MCP, a loop running elsewhere still shows as online elsewhere, and a manual Start loop asks first.
+- htmlparser2's `domutils` is pinned to the patched 4.1 line.
 
 ### Fixed
 - **A repeated OAuth redirect no longer signs you out.** The browser page that finishes Connect opens the editor on its own and also offers Open again. The sign-in service treats a second use of that code as a replay and revokes the key it just issued. The editor now exchanges the code only while that sign-in is still pending, takes the pending record before the token request, and ignores a repeated, unknown, or expired redirect. A second window cannot redeem the same code. If the token request never reaches the service, Open again can try the same code once. A key the service already issued is kept if Connect is started again while that request is still running. Any other failure asks you to start Connect again.
