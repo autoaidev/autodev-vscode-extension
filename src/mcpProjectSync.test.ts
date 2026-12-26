@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as path from 'path';
+import { execFileSync } from 'child_process';
 import { copilotMcpConfigPath } from 'autodev-cli/configManager';
 import { saveProjectUserMcp } from 'autodev-cli/core/projectMcp';
 import { makeTmp } from './testTmp.ts';
@@ -105,9 +106,11 @@ test('attached Save All writes enabled servers beside the office entry', () => {
   for (const name of [...BUILTINS, OFFICE, 'my-tool']) {
     assert.ok(vscode[name], name);
     assert.ok(ocMcp[name], name);
-    assert.ok(copilot[name], name);
     assert.ok(grok.includes(`[mcp_servers.${name}]`), name);
   }
+  // The loop's Copilot file stays the CLI's: built-ins and user servers, no app office row.
+  for (const name of [...BUILTINS, 'my-tool']) { assert.ok(copilot[name], name); }
+  assert.equal(copilot[OFFICE], undefined);
   assert.equal(vscode['notes-local'].command, 'notes');
   assert.equal(vscode['mcp-atlassian'], undefined);
   assert.equal(vscode[OFFICE].command, 'cmd');
@@ -116,9 +119,6 @@ test('attached Save All writes enabled servers beside the office entry', () => {
   assert.equal(ocMcp.memory.timeout, 90000);
   assert.equal((opencode.experimental as { mcp_timeout?: number }).mcp_timeout, 90000);
   assert.equal(opencode.provider, 'keep-me');
-  assert.equal(copilot[OFFICE].command, 'cmd');
-  assert.ok((copilot[OFFICE].args as string[]).includes('--no-worker'));
-  assert.equal(copilot['pixel-office'], undefined);
   assert.ok(grok.includes('model = "grok-test"'));
   assert.ok(grok.includes('keep = true'));
   assert.ok(grok.includes('--no-worker'));
@@ -229,4 +229,69 @@ test('a normal folder still syncs through the CLI', () => {
   assert.equal(after.memory.command, 'npx');
   const disabled = serversOf(path.join(root, '.autodev', 'mcp-disabled.json'), 'mcpServers');
   assert.equal((disabled['mcp-atlassian'].env as { JIRA_API_TOKEN?: string }).JIRA_API_TOKEN, 'jira-test-token');
+});
+
+function git(root: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'user.email=t@example.test', '-c', 'user.name=t', ...args], { cwd: root, encoding: 'utf8' });
+}
+
+test('attached sync git-excludes the files it writes and refuses a tracked one', () => {
+  const root = makeTmp('mcp-sync-git-');
+  git(root, 'init', '-q');
+  writeSettings(root);
+  const mcpFile = path.join(root, '.mcp.json');
+  fs.writeFileSync(mcpFile, JSON.stringify({ mcpServers: { [OFFICE]: OFFICE_ENTRY } }, null, 2));
+  saveUserMcp(root, { jira: { command: 'npx', args: ['-y', 'mcp-atlassian'], env: { JIRA_API_TOKEN: 'jira-test-token' } } });
+  syncWorkspaceMcp(root);
+  assert.equal(serversOf(mcpFile, 'mcpServers').jira.command, 'npx');
+  // Nothing outside .autodev/ (excluded by protectCredentialCopies) is visible to git.
+  const visible = git(root, 'status', '--porcelain', '-uall').split('\n').filter((l) => l && !l.includes('.autodev/'));
+  assert.deepEqual(visible, []);
+
+  const tracked = makeTmp('mcp-sync-tracked-');
+  git(tracked, 'init', '-q');
+  writeSettings(tracked);
+  const trackedFile = path.join(tracked, '.mcp.json');
+  fs.writeFileSync(trackedFile, JSON.stringify({ mcpServers: { [OFFICE]: OFFICE_ENTRY } }, null, 2));
+  git(tracked, 'add', '-f', '.mcp.json');
+  git(tracked, 'commit', '-qm', 'init');
+  const before = fs.readFileSync(trackedFile, 'utf8');
+  assert.throws(() => saveUserMcp(tracked, { jira: { command: 'npx', args: [], env: { JIRA_API_TOKEN: 'jira-test-token' } } }), /tracked by git/);
+  assert.throws(() => syncWorkspaceMcp(tracked), /tracked by git/);
+  assert.equal(fs.readFileSync(trackedFile, 'utf8'), before);
+});
+
+test('attached Save keeps keys of a hand-written server the form does not show', () => {
+  const root = makeTmp('mcp-sync-hand-');
+  writeSettings(root);
+  const mcpFile = path.join(root, '.mcp.json');
+  fs.writeFileSync(mcpFile, JSON.stringify({
+    mcpServers: { [OFFICE]: OFFICE_ENTRY, mine: { type: 'stdio', command: 'node', args: ['s.js'], cwd: 'tools', timeout: 9 } },
+  }, null, 2));
+  saveUserMcp(root, { mine: { command: 'node', args: ['s2.js'] } });
+  const mine = serversOf(mcpFile, 'mcpServers').mine;
+  assert.deepEqual(mine.args, ['s2.js']);
+  assert.equal(mine.cwd, 'tools');
+  assert.equal(mine.timeout, 9);
+  assert.equal(mine.type, 'stdio');
+});
+
+test('attached sync wraps built-in npx in cmd /c on Windows', () => {
+  const root = makeTmp('mcp-sync-win-');
+  writeSettings(root);
+  fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({ mcpServers: { [OFFICE]: OFFICE_ENTRY } }, null, 2));
+  syncWorkspaceMcp(root, 'win32');
+  const mcp = serversOf(path.join(root, '.mcp.json'), 'mcpServers');
+  assert.equal(mcp.memory.command, 'cmd');
+  assert.deepEqual((mcp.memory.args as string[]).slice(0, 3), ['/c', 'npx', '-y']);
+  assert.deepEqual(mcp[OFFICE], OFFICE_ENTRY);
+});
+
+test('attached sync leaves office-pushed servers in the loop Copilot file', () => {
+  const root = makeTmp('mcp-sync-pushed-');
+  writeSettings(root);
+  fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({ mcpServers: { [OFFICE]: OFFICE_ENTRY } }, null, 2));
+  fs.writeFileSync(path.join(root, '.autodev', 'mcp-remote.json'), JSON.stringify({ mcpServers: { pushed: { type: 'http', url: 'https://example.test/mcp' } } }));
+  syncWorkspaceMcp(root);
+  assert.equal(serversOf(copilotMcpConfigPath(root), 'mcpServers').pushed.url, 'https://example.test/mcp');
 });

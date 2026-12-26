@@ -12,9 +12,10 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { ConfigManager, copilotMcpConfigPath } from 'autodev-cli/configManager';
+import { ConfigManager } from 'autodev-cli/configManager';
 import { isAttachedRoot, isOfficeMcpName } from 'autodev-cli/core/attachedFolder';
 import { readJsonConfig, updateJsonConfig, type JsonObject } from 'autodev-cli/core/jsoncFile';
+import { ensureGitExclude, gitTrackedUnder } from 'autodev-cli/core/projectGitignore';
 import { resolveMcpStartupTimeoutSec } from 'autodev-cli/core/mcpStartupTimeout';
 import { tomlBasicString } from 'autodev-cli/core/officeBridge';
 import {
@@ -37,6 +38,40 @@ const BUILTIN_NAMES = new Set(DEFAULT_MCP_SERVERS.map((s) => s.name));
 // .mcp.json is no longer in that file or the disabled side store, so the next
 // sync would otherwise leave it in .vscode/mcp.json and opencode.json.
 const EDITOR_MANAGED_NAMES = path.join('.autodev', 'mcp-managed-names.json');
+// Keys of an entry the Tools form rebuilds. Anything else on a server the user
+// wrote by hand (cwd, timeout, ...) is carried over on save.
+const FORM_KEYS = new Set(['command', 'args', 'env', 'type', 'url', 'headers', 'enabled', 'alwaysLoad', '_meta']);
+
+/**
+ * An app-managed folder is the user's own repo, and its .autodev/ is the only
+ * path AutoDev git-excludes there. These files can hold MCP keys (env, bearer
+ * headers), so a tracked one is not written, and an untracked one is added to
+ * .git/info/exclude before it is.
+ */
+function guardEditorFile(root: string, rel: string): void {
+  const tracked = gitTrackedUnder(root, rel);
+  if (tracked && tracked.length > 0) {
+    throw new Error(`${rel} is tracked by git, so MCP servers were not written to it`);
+  }
+  ensureGitExclude(root, [rel]);
+}
+
+/** Claude Code on Windows starts `npx` only through `cmd /c` (the form the app writes for the office entry). */
+function launcherFor(command: string, args: string[], platform: NodeJS.Platform): { command: string; args: string[] } {
+  return platform === 'win32' && command === 'npx'
+    ? { command: 'cmd', args: ['/c', 'npx', ...args] }
+    : { command, args: [...args] };
+}
+
+function carryHandWrittenKeys(prev: McpJsonEntry | undefined, next: McpJsonEntry): McpJsonEntry {
+  if (!prev || isRemoteMcp(prev) !== isRemoteMcp(next)) { return next; }
+  const extras: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(prev)) {
+    if (!FORM_KEYS.has(k)) { extras[k] = v; }
+  }
+  if (!isRemoteMcp(next) && prev.type === 'stdio') { extras['type'] = 'stdio'; }
+  return { ...(extras as McpJsonEntry), ...next };
+}
 
 export function mcpSavedNotice(count: number): string {
   const label = count === 1 ? '1 MCP server' : `${count} MCP servers`;
@@ -62,7 +97,7 @@ export function saveUserMcp(root: string, userEntries: McpJsonEntries): void {
       disabled[name] = stampUser(name, raw, false);
       delete next[name];
     } else {
-      next[name] = stampUser(name, raw, true);
+      next[name] = carryHandWrittenKeys(current[name], stampUser(name, raw, true));
     }
   }
   for (const name of Object.keys(current)) {
@@ -103,17 +138,17 @@ export function removeUserMcp(root: string, name: string): boolean {
  * An app-managed folder writes the editor files the CLI skips, then refreshes
  * the loop's .autodev copies. Returns the server names now in .mcp.json.
  */
-export function syncWorkspaceMcp(root: string): string[] {
+export function syncWorkspaceMcp(root: string, platform: NodeJS.Platform = process.platform): string[] {
   if (!isAttachedRoot(root)) {
     ConfigManager.syncProjectMcpServers(root);
     return projectServerNames(root);
   }
-  const { servers, managedNames } = materializeAttachedProjectMcp(root);
+  const { servers, managedNames } = materializeAttachedProjectMcp(root, platform);
+  // The loop's own copies under .autodev/ (claude-mcp.json, copilot-mcp.json,
+  // opencode/) stay the CLI's: they carry office-pushed servers and the loop's
+  // single `pixel-office` connection, which the editor set does not.
   try { ConfigManager.syncProjectMcpServers(root); }
   catch { /* the loop copies are secondary; the project files below are the editor's */ }
-  // syncAttachedMcp rewrites .autodev/copilot-mcp.json without the app's
-  // pixel-office-<agent> row. Write the editor set after that so Copilot
-  // matches .mcp.json.
   fanOutEditorMcp(root, servers, managedNames);
   writeEditorManagedNames(root, [
     ...Object.keys(servers),
@@ -122,7 +157,7 @@ export function syncWorkspaceMcp(root: string): string[] {
   return Object.keys(servers);
 }
 
-function materializeAttachedProjectMcp(root: string): { servers: McpJsonEntries; managedNames: Set<string> } {
+function materializeAttachedProjectMcp(root: string, platform: NodeJS.Platform): { servers: McpJsonEntries; managedNames: Set<string> } {
   const before = readProjectServers(root);
   const disabledBuiltins = disabledBuiltinNames(root);
   const servers: McpJsonEntries = {};
@@ -132,8 +167,7 @@ function materializeAttachedProjectMcp(root: string): { servers: McpJsonEntries;
   for (const spec of DEFAULT_MCP_SERVERS) {
     if (disabledBuiltins.has(spec.name) || isOfficeMcpName(spec.name) || servers[spec.name]) { continue; }
     servers[spec.name] = {
-      command: spec.command,
-      args: [...spec.args],
+      ...launcherFor(spec.command, spec.args, platform),
       ...(spec.env ? { env: { ...spec.env } } : {}),
       alwaysLoad: true,
       _meta: { managedBy: 'autoaidev', name: spec.name, kind: 'builtin' },
@@ -173,6 +207,7 @@ function fanOutEditorMcp(root: string, servers: McpJsonEntries, managedNames: Se
     catch (err) { failures.push(`${label}: ${err instanceof Error ? err.message : String(err)}`); }
   };
   step('.vscode/mcp.json', () => {
+    guardEditorFile(root, '.vscode/mcp.json');
     updateJsonConfig(path.join(root, '.vscode', 'mcp.json'), (cfg) => {
       const srv = asObject(cfg['servers']);
       for (const name of managedNames) {
@@ -184,6 +219,7 @@ function fanOutEditorMcp(root: string, servers: McpJsonEntries, managedNames: Se
     }, { secure: true, warnRoot: root });
   });
   step('opencode.json', () => {
+    guardEditorFile(root, 'opencode.json');
     updateJsonConfig(path.join(root, 'opencode.json'), (cfg) => {
       const mcp = asObject(cfg['mcp']);
       for (const name of managedNames) {
@@ -198,16 +234,8 @@ function fanOutEditorMcp(root: string, servers: McpJsonEntries, managedNames: Se
     }, { secure: true, warnRoot: root });
   });
   step('.grok/config.toml', () => {
+    guardEditorFile(root, '.grok/config.toml');
     writeGrokMcp(path.join(root, '.grok', 'config.toml'), servers, managedNames, timeoutSec);
-  });
-  step('.autodev/copilot-mcp.json', () => {
-    const file = copilotMcpConfigPath(root);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const srv: JsonObject = {};
-    for (const [name, entry] of Object.entries(servers)) {
-      srv[name] = copilotServer(entry, timeoutMs);
-    }
-    writeFileSecure(file, JSON.stringify({ mcpServers: srv }, null, 2) + '\n');
   });
   if (failures.length > 0) {
     throw new Error(`MCP servers are in .mcp.json, but ${failures.join('; ')}`);
@@ -247,26 +275,6 @@ function opencodeServer(entry: McpJsonEntry, timeoutMs: number): JsonObject {
   };
   if (entry.env && Object.keys(entry.env).length > 0) { row['environment'] = { ...entry.env }; }
   return row;
-}
-
-function copilotServer(entry: McpJsonEntry, timeoutMs: number): JsonObject {
-  if (isRemoteMcp(entry) && entry.url) {
-    return {
-      type: entry.type === 'sse' ? 'sse' : 'http',
-      url: entry.url,
-      ...(entry.headers ? { headers: { ...entry.headers } } : {}),
-      tools: ['*'],
-      timeout: timeoutMs,
-    };
-  }
-  return {
-    type: 'local',
-    command: entry.command,
-    args: entry.args ?? [],
-    env: entry.env ?? {},
-    tools: ['*'],
-    timeout: timeoutMs,
-  };
 }
 
 function writeGrokMcp(filePath: string, servers: McpJsonEntries, managedNames: Set<string>, startupTimeoutSec: number): void {
@@ -429,7 +437,13 @@ function writeProjectServers(root: string, servers: McpJsonEntries): void {
   if (why) {
     throw new Error(`.mcp.json could not be read (${why}). It was left unchanged.`);
   }
-  updateJsonConfig(path.join(root, '.mcp.json'), (cfg) => {
+  const file = path.join(root, '.mcp.json');
+  const read = readJsonConfig(file);
+  // Nothing to change: leave the file (and a tracked one) alone.
+  if (read.ok && read.exists && read.plainJson
+    && JSON.stringify(read.value['mcpServers'] ?? {}) === JSON.stringify(servers)) { return; }
+  guardEditorFile(root, '.mcp.json');
+  updateJsonConfig(file, (cfg) => {
     cfg.mcpServers = servers as unknown as JsonObject;
   }, { secure: true, warnRoot: root });
 }
