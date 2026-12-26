@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { applySetupUrl, applyWsUrl } from 'autodev-cli/connect';
-import { ConfigManager } from 'autodev-cli/configManager';
+import { syncWorkspaceMcp } from './mcpProjectSync';
 import { loadSettings } from './settings';
 import { clearOfficeMcpOptOut } from './settingsIntent';
 import { clearCurrentOfficeSecret, protectCredentialCopies, registerOAuthUriHandler, startOAuthSignIn } from './oauthConnect';
@@ -220,7 +220,7 @@ async function connectOfficeByUrl(context: vscode.ExtensionContext, deps: Connec
           await applySetupUrl(root, url, { reenableOfficeMcp: true });
         }
         if (clearOfficeMcpOptOut(root)) {
-          ConfigManager.syncProjectMcpServers(root);
+          syncWorkspaceMcp(root);
           log('Re-enabled the pixel-office MCP server (was deprovisioned)');
         }
         // A pasted invite is not an OAuth token. Drop the stored office secret

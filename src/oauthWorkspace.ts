@@ -1,9 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { applyWsUrl } from 'autodev-cli/connect';
-import { ConfigManager } from 'autodev-cli/configManager';
 import { remoteCatalogEntry, remoteServerSpec } from 'autodev-cli/core/mcpCatalog';
-import { loadProjectUserMcp, removeProjectUserMcp, saveProjectUserMcp } from 'autodev-cli/core/projectMcp';
+import { loadProjectUserMcp } from 'autodev-cli/core/projectMcp';
+import { removeUserMcp, saveUserMcp, syncWorkspaceMcp } from './mcpProjectSync';
 import { ensureGitExclude, gitExcludeFile, gitIgnoreModeOf } from 'autodev-cli/core/projectGitignore';
 import { ensureAttachedIgnore, isAttachedRoot } from 'autodev-cli/core/attachedFolder';
 import { loadSettingsForRoot, settingsReadPath, settingsWritePath } from 'autodev-cli/core/settingsLoader';
@@ -65,8 +65,9 @@ export function protectCredentialCopies(root: string): void {
     const settings = loadSettingsForRoot(root) as { gitIgnoreMode?: unknown };
     const mode = gitIgnoreModeOf(settings.gitIgnoreMode);
     if (isAttachedRoot(root)) {
-      // Attached folders keep secrets under .autodev/ and do not edit .gitignore.
-      // MCP sync does not write .grok/ or .mcp.json there.
+      // Attached folders keep AutoDev's own secrets under .autodev/ and do not
+      // edit .gitignore. Save All & Sync still writes .mcp.json and the provider
+      // copies for the editor session; this helper only excludes .autodev/.
       ensureAttachedIgnore(root, mode);
     } else if (mode === 'exclude' && gitExcludeFile(root)) {
       ensureGitExclude(root, [...CREDENTIAL_IGNORE_ENTRIES]);
@@ -107,7 +108,7 @@ function writeMemoryEntry(root: string, accessToken: string, mcpUrl: string): vo
   server._meta = { ...(server._meta || {}), catalogId: entry.id };
   const user = loadProjectUserMcp(root);
   user[entry.id] = server;
-  saveProjectUserMcp(root, user);
+  saveUserMcp(root, user);
   try { applyAllSkills(root); applyMcpSkills(root, loadSettingsForRoot(root)); } catch { /* same as the paste-key path */ }
 }
 
@@ -137,7 +138,7 @@ export async function applyOfficeConnection(
   await context.workspaceState.update(OFFICE_WEB_HINT_STATE_KEY, undefined);
   applyWsUrl(root, connectUrl, { reenableOfficeMcp: true });
   if (clearOfficeMcpOptOut(root)) {
-    ConfigManager.syncProjectMcpServers(root);
+    syncWorkspaceMcp(root);
   }
   protectCredentialCopies(root);
   return {
@@ -156,7 +157,7 @@ export async function applyMemoryConnection(
   const mcpUrl = resolveMemoryMcpUrl(token, issuer);
   await context.secrets.store(memorySecretKey(root), serializeMemorySecret(token, issuer));
   writeMemoryEntry(root, token.access_token, mcpUrl);
-  ConfigManager.syncProjectMcpServers(root);
+  syncWorkspaceMcp(root);
   protectCredentialCopies(root);
   const label = safeDisplayLabel(token.agent.name || token.agent.id || 'SyntheticMem') || 'SyntheticMem';
   return { label };
@@ -179,7 +180,7 @@ export async function injectOfficeTokenFromSecret(context: OAuthWorkspaceContext
   const same = settings.serverApiKey === stored.accessToken && settings.wsUrl === stored.connectUrl;
   if (!same) {
     applyWsUrl(root, stored.connectUrl, { reenableOfficeMcp: true });
-    if (clearOfficeMcpOptOut(root)) { ConfigManager.syncProjectMcpServers(root); }
+    if (clearOfficeMcpOptOut(root)) { syncWorkspaceMcp(root); }
   }
   protectCredentialCopies(root);
 }
@@ -209,7 +210,7 @@ export async function injectStoredTokens(context: OAuthWorkspaceContext, root: s
   await injectOfficeTokenFromSecret(context, root);
   const memoryChanged = await injectMemoryTokenFromSecret(context, root);
   if (memoryChanged) {
-    try { ConfigManager.syncProjectMcpServers(root); } catch { /* the sync caller reports this */ }
+    try { syncWorkspaceMcp(root); } catch { /* the sync caller reports this */ }
     protectCredentialCopies(root);
   }
 }
@@ -256,7 +257,7 @@ export async function disconnectSyntheticMem(
     }
   }
   await clearMemoryOAuthSecret(context, root);
-  if (entry) { removeProjectUserMcp(root, entry.id); }
+  if (entry) { removeUserMcp(root, entry.id); }
   protectCredentialCopies(root);
   return { revoked, warning };
 }
@@ -349,7 +350,7 @@ export async function disconnectOffice(
   await clearCurrentOfficeSecret(context, root);
   let warning: string | undefined;
   try {
-    ConfigManager.syncProjectMcpServers(root);
+    syncWorkspaceMcp(root);
   } catch (err) {
     warning = err instanceof Error ? redactOAuthText(err.message) : 'MCP config sync failed.';
   }
