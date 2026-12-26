@@ -2,7 +2,10 @@
 
 All notable changes to AutoAIDev are documented here.
 
-## [Unreleased]
+## [1.0.402] — 2026-12-26
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.25 shared core.** Its one change is for the standalone CLI, which no longer exits on its own while it waits for you to sign in again; inside VS Code the loop behaves as before.
 
 ### Fixed
 - **Save All & Sync on a folder the AutoDev app manages writes the MCP servers you turned on.** The Tools tab could stay on "Saving…" and leave `.mcp.json` holding only the office entry. It now writes every enabled built-in, user, and custom server into `.mcp.json` beside that office entry, and into `.vscode/mcp.json`, `opencode.json`, and `.grok/config.toml`; those files are added to `.git/info/exclude`, and one git tracks is not written. On Windows the built-ins start through `cmd /c npx`. The office entry stays as the app wrote it. Unticked servers are left out of those files; a saved credential for one stays in `.autodev/mcp-disabled.json`. A Grok server already in `.grok/config.toml` that this save did not enable is kept. The panel then says how many servers were saved. A `.mcp.json` that does not parse is left unchanged, and the panel shows the error instead of "Saving…".
