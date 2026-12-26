@@ -7,7 +7,8 @@ import { detectBinPath } from './binDetect';
 import { areHooksInstalled, installHooks, uninstallHooks } from 'autodev-cli/hooksManager';
 import { isOpenCodeHooksInstalled, installOpenCodeHooks, uninstallOpenCodeHooks } from 'autodev-cli/openCodeHooksManager';
 import { ConfigManager } from 'autodev-cli/configManager';
-import { loadProjectUserMcp, saveProjectUserMcp, removeProjectUserMcp } from 'autodev-cli/core/projectMcp';
+import { loadProjectUserMcp } from 'autodev-cli/core/projectMcp';
+import { mcpSavedNotice, removeUserMcp, saveUserMcp, syncWorkspaceMcp } from './mcpProjectSync';
 import { buildDetect } from 'autodev-cli/commands/mcp';
 import { serverSpecFor, catalogEntry, uvInstallHint, pythonInstallHint, remoteCatalogEntry, remoteServerSpec, type CreativeAppId } from 'autodev-cli/core/mcpCatalog';
 import { fetchRemoteDemoKey } from 'autodev-cli/commands/mcp';
@@ -131,6 +132,12 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
   private _connForce = false;
   private _presenceWatcher?: vscode.FileSystemWatcher;
   private _mcpWatcher?: vscode.FileSystemWatcher;
+  /** Set for the Save All that is in flight, so the next push can confirm it. */
+  private _announceMcpSave = false;
+  /** Shown on the Tools tab until the next save replaces it. */
+  private _mcpSaveNotice: string | null = null;
+  /** Shown on the Tools tab until a later sync succeeds. Survives the re-render that follows a push. */
+  private _mcpSaveError: string | null = null;
   private _mcpOfficeBroken = false;
   private _mcpMemoryBroken = false;
   /** checkedAt of the newest doctor result applied to the cards. */
@@ -374,7 +381,6 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
             command?: string; args?: string[]; env?: Record<string, string>; enabled?: boolean;
             type?: string; url?: string; headers?: Record<string, string>;
           }> = {};
-          let activeCount = 0;
           for (const [name, e] of Object.entries(entries)) {
             if (!e) {continue;}
             if (typeof e.url === 'string' && e.url) {
@@ -382,27 +388,45 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
             } else {
               allForMcp[name] = { command: e.command, args: e.args, ...(e.env ? { env: e.env } : {}), ...(e.enabled === false ? { enabled: false } : {}) };
             }
-            if (e.enabled !== false) {activeCount++;}
           }
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (root) {
-            saveProjectUserMcp(root, allForMcp as Parameters<typeof saveProjectUserMcp>[1]);
+          if (!root) {
+            this._view?.webview.postMessage({ command: 'mcpFieldError', error: 'Open a folder first.' });
+            break;
+          }
+          this._announceMcpSave = true;
+          this._mcpSaveNotice = null;
+          this._mcpSaveError = null;
+          try {
+            // Built-in checkboxes are already in disabledBuiltinMcp. saveUserMcp
+            // writes the user rows; sync adds the ticked built-ins and fans the
+            // set out, including on a folder the app manages.
+            saveUserMcp(root, allForMcp as Parameters<typeof saveUserMcp>[1]);
             try {
               applyAllSkills(root);
               applyMcpSkills(root, loadSettings());
             } catch { /* ignore */ }
+            const saved = await this._syncAndPushMcpAsync();
+            if (saved && this._mcpSaveNotice) {
+              vscode.window.showInformationMessage(`AutoDev: ${this._mcpSaveNotice}`);
+            }
+          } catch (err) {
+            this._announceMcpSave = false;
+            const text = err instanceof Error ? err.message : String(err);
+            this._mcpSaveError = text;
+            this._view?.webview.postMessage({ command: 'mcpFieldError', error: text });
           }
-          this._syncAndPushMcp();
-          vscode.window.showInformationMessage(
-            `AutoDev: ${activeCount} MCP server${activeCount === 1 ? '' : 's'} active — saved to .mcp.json.`
-          );
           break;
         }
         case 'removeMcpEntry': {
           const name = String(msg.name ?? '').trim();
           if (!name) {break;}
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-          if (root) {removeProjectUserMcp(root, name);}
+          if (root && !removeUserMcp(root, name)) {
+            // The office row and the built-in names are not deleted from here.
+            this._view?.webview.postMessage({ command: 'mcpFieldError', error: `'${name}' was left in .mcp.json.` });
+            break;
+          }
           this._syncAndPushMcp();
           vscode.window.showInformationMessage(`AutoDev: '${name}' removed.`);
           break;
@@ -449,7 +473,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
             const server = serverSpecFor(app, process.platform, { gimpClientPath: gimpClient });
             const user = loadProjectUserMcp(root);
             user[entry.serverName] = server;
-            saveProjectUserMcp(root, user);
+            saveUserMcp(root, user);
             // Mirror saveMcpBulk so the server reaches every provider config.
             try { applyAllSkills(root); applyMcpSkills(root, loadSettings()); } catch { /* ignore */ }
             this._syncAndPushMcp();
@@ -478,7 +502,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
           const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
           if (!root) {break;}
           const entry = catalogEntry(app, process.platform);
-          removeProjectUserMcp(root, entry.serverName);
+          removeUserMcp(root, entry.serverName);
           this._syncAndPushMcp();
           vscode.window.showInformationMessage(`AutoDev: ${entry.name} MCP server disabled.`);
           break;
@@ -991,7 +1015,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
         server._meta = { ...(server._meta || {}), catalogId: entry.id };
         user[entry.id] = server;
       }
-      saveProjectUserMcp(root, user);
+      saveUserMcp(root, user);
       try { applyAllSkills(root); applyMcpSkills(root, loadSettings()); } catch { /* ignore */ }
       this._syncAndPushMcp();
       return { ok: true };
@@ -1007,7 +1031,7 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
    */
   private async _bindInviteLink(root: string, wsUrl: string): Promise<void> {
     applyWsUrl(root, wsUrl, { reenableOfficeMcp: true });
-    if (clearOfficeMcpOptOut(root)) { ConfigManager.syncProjectMcpServers(root); }
+    if (clearOfficeMcpOptOut(root)) { syncWorkspaceMcp(root); }
     await clearCurrentOfficeSecret(this._context, root);
     await this._context.workspaceState.update(OFFICE_WEB_HINT_STATE_KEY, undefined);
     protectCredentialCopies(root);
@@ -1251,19 +1275,48 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
     void this._syncAndPushMcpAsync();
   }
 
-  private async _syncAndPushMcpAsync(): Promise<void> {
+  private async _syncAndPushMcpAsync(): Promise<boolean> {
     const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    let ok = true;
+    let failure: string | null = null;
     if (root) {
       try { await injectMemoryTokenFromSecret(this._context, root); }
-      catch (err) { vscode.window.showErrorMessage(`AutoDev: MCP sync failed: ${err}`); }
-      try { ConfigManager.syncProjectMcpServers(root); }
-      catch (err) { vscode.window.showErrorMessage(`AutoDev: MCP sync failed: ${err}`); }
+      catch (err) {
+        ok = false;
+        failure = err instanceof Error ? err.message : String(err);
+        vscode.window.showErrorMessage(`AutoDev: MCP sync failed: ${failure}`);
+      }
+      try {
+        const names = syncWorkspaceMcp(root);
+        if (this._announceMcpSave && ok) { this._mcpSaveNotice = mcpSavedNotice(names.length); }
+      } catch (err) {
+        ok = false;
+        failure = err instanceof Error ? err.message : String(err);
+        vscode.window.showErrorMessage(`AutoDev: MCP sync failed: ${failure}`);
+      }
+      // A push re-renders the Tools tab. Keep the error on that payload so the
+      // re-render does not wipe it back to a blank "Saving…" line, and do not
+      // announce a save that failed.
+      if (!ok) {
+        this._mcpSaveNotice = null;
+        this._mcpSaveError = failure;
+      } else {
+        this._mcpSaveError = null;
+      }
+      this._announceMcpSave = false;
       protectCredentialCopies(root);
+    } else {
+      this._announceMcpSave = false;
+      ok = false;
     }
     invalidateMcpInstallCache();
     this._push();
+    if (failure) {
+      this._view?.webview.postMessage({ command: 'mcpFieldError', error: failure });
+    }
     void this.refreshConnections();
     this._refreshMcpInstall(); // re-probe in background, push when done
+    return ok;
   }
 
   /**
@@ -1476,6 +1529,8 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       openCodeHooksInstalled: root ? isOpenCodeHooksInstalled(root) : false,
       mcpDefaults: DEFAULT_MCP_SERVERS.map(s => ({ name: s.name, command: s.command, args: s.args })),
       disabledBuiltinMcp: settings.disabledBuiltinMcp ?? [],
+      mcpSaveNotice: this._mcpSaveNotice,
+      mcpSaveError: this._mcpSaveError,
       mcpInstall,
       profileSections: PROFILE_SECTIONS.map(s => ({ id: s.id, label: s.label })),
       enabledProfileSections: settings.enabledProfileSections ?? [],

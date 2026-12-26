@@ -420,7 +420,9 @@ function populateMcp(s, defaults){
   }
   _renderCustomCards(filtered);
 
-  setMcpStatus('', '');
+  if (state && state.mcpSaveError) { setMcpStatus('error', state.mcpSaveError); }
+  else if (state && state.mcpSaveNotice) { setMcpStatus('ok', state.mcpSaveNotice); }
+  else { setMcpStatus('', ''); }
   window.__mcpFormReady = true;
 
   // Detected creative apps → enable MCP. Ask the extension to run the CLI's
