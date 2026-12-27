@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.403] — 2026-12-27
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.26 shared core.** A grok-acp agent that failed every turn in under a second now shows why each turn failed, stops early when the same failure repeats, and gets a fresh backend session after two instant failures in a row instead of staying stuck. Memory checks no longer count or stop daemons an agent detached.
+
 ## [1.0.402] — 2026-12-26
 
 ### Changed
