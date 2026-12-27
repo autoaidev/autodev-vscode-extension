@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.404] — 2026-12-27
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.27 shared core.** When a grok agent's backend is recycled, browsers that its MCP servers started (for example the Chromium that Playwright MCP launches) are now stopped with their server instead of being left running, and their memory is counted with the agent's other child processes. The loop also stays responsive while it waits for those processes to exit. Linux only.
+
 ## [1.0.403] — 2026-12-27
 
 ### Changed
