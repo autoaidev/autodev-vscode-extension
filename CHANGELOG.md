@@ -2,6 +2,14 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.405] — 2026-12-29
+
+### Security
+- **The extension now needs a trusted workspace.** It runs a project's MCP servers and agents, so it stays off in Restricted Mode until you trust the folder.
+- **Safer MCP install checks.** The install-status check only runs known package runners with strictly checked package names, and never passes command or argument text from a workspace's `.mcp.json` through a shell. Package names for the Install button must follow npm naming rules.
+- **No HTML from outside values.** Model names and other values that come from outside the extension are no longer inserted into the sidebar as HTML.
+- **Bundles the AutoDev CLI 1.10.28 shared core.** MCP install checks never use a shell, the git panel refuses option-like refs, the file browser refuses to change settings, hooks and MCP config files, backup restore skips hooks and protected files, and error output is redacted more reliably.
+
 ## [1.0.404] — 2026-12-27
 
 ### Changed
