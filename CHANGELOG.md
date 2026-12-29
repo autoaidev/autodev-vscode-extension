@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.406] — 2026-12-29
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.29 shared core.** An agent whose office key was revoked now backs off instead of reconnecting in a tight loop, and replies that need an SSO sign-in or report an expired token get clear messages.
+
 ## [1.0.405] — 2026-12-29
 
 ### Security
