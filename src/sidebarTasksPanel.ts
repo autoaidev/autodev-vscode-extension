@@ -143,8 +143,10 @@ function renderTasks(){
   var pending=state.tasks.filter(function(t){return t.status!=='done';});
   var done=state.tasks.filter(function(t){return t.status==='done';});
   list.innerHTML=pending.concat(done).map(function(t){
-    return '<div class="task '+t.status+'" data-line="'+(t.line||0)+'">'
-      +'<span class="task-icon">'+statusIcon(t.status)+'</span>'
+    var st=(t.status==='done'||t.status==='in-progress'||t.status==='todo')?t.status:'todo';
+    var line=String(Math.max(0, parseInt(t.line,10)||0));
+    return '<div class="task '+st+'" data-line="'+line+'">'
+      +'<span class="task-icon">'+statusIcon(st)+'</span>'
       +'<div class="task-body"><div class="task-text">'+esc(t.text)+'</div>'
       +(t.completedDate?'<div class="task-date">'+esc(t.completedDate)+'</div>':'')
       +'</div></div>';
