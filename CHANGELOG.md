@@ -2,6 +2,14 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [Unreleased]
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.31 shared core.** Two instant messages with the same text are both delivered, hook commands find Node.js in common install locations when it is not on `PATH`, and processes the CLI starts no longer inherit `ELECTRON_RUN_AS_NODE`.
+
+### Fixed
+- **Hook upkeep on activation.** In CLI 1.10.31 the Claude and Copilot hook checks only answer yes or no, so activation now runs the CLI's hook repair first. It rewrites AutoDev hook commands that do not run node, drops obsolete hook events, and refreshes stale `.autodev/scripts/hook-*.mjs` files, as before. Hooks are then reinstalled when either side is not current.
+
 ## [1.0.408] — 2026-12-31
 
 ### Security

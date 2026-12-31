@@ -12,7 +12,7 @@ import { closeOpencodeSdkClient, closeAllOpencodeSdkClients } from 'autodev-cli/
 import { VsFileWatcher, VsProcessLauncher } from './vscode/vsAdapters';
 import { ConfigManager } from 'autodev-cli/configManager';
 import { PROVIDERS } from 'autodev-cli/providers';
-import { areClaudeHooksInstalled, areCopilotHooksInstalled, installHooks } from 'autodev-cli/hooksManager';
+import { maintainWorkspaceHooks } from './workspaceHooks';
 import { isOpenCodeHooksInstalled, installOpenCodeHooks } from 'autodev-cli/openCodeHooksManager';
 import { saveSettings } from './settings';
 import { exportAgentBackup, importAgentBackup } from './agentBackup';
@@ -69,13 +69,9 @@ export function activate(context: vscode.ExtensionContext): void {
   if (root && !attached) {
     try {
       const s = loadSettings();
-      // Check Claude and Copilot independently — areHooksInstalled is an OR
-      // (either side is enough for the UI badge), but we want to migrate if
-      // *either* side is stale or has duplicate legacy entries lingering.
-      if (s.hooksEnabled && (!areClaudeHooksInstalled(root) || !areCopilotHooksInstalled(root))) {
-        log('Migrating hook commands to per-workspace JSONL sink…');
-        installHooks('project', root);
-      }
+      // Repair first (commands that do not run node, obsolete events, stale
+      // hook scripts), then reinstall when either side is not current.
+      if (s.hooksEnabled) { maintainWorkspaceHooks(root, log); }
       // Auto-install OpenCode hooks when hooksEnabled is true and the active
       // provider is opencode-cli or opencode-sdk. The plugin is idempotent —
       // re-installing only overwrites if the workspace path changed.
