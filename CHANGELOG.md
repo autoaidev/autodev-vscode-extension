@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.408] — 2026-12-31
+
+### Security
+- **Build tooling only.** minimatch is now 11.0.31 for the packages that install 11.x (GHSA-p9q2-3w37-w9wr), and test-exclude's glob is now 15.0.20 (GHSA-w4g8-mp59-hhc3). None of these ship in the extension, and the bundled CLI is still 1.10.30.
+
 ## [1.0.407] — 2026-12-30
 
 ### Changed
