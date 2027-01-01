@@ -2,9 +2,10 @@
 
 All notable changes to AutoAIDev are documented here.
 
-## [Unreleased]
+## [1.0.410] — 2027-01-01
 
 ### Changed
+- **Bundles the AutoDev CLI 1.10.32 shared core.** The Claude model catalog lists the current family first, and the default Claude model is Opus 5.5 (`claude-opus-5-5`).
 - **Claude model menu.** Claude Code now offers Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 (1M context), then Opus 5, Opus 4.8, Sonnet 5 (1M), and Haiku 4.5 (200K). Each menu label shows its context window. A model id already saved in settings stays selected. The Copilot menu is unchanged.
 
 ## [1.0.409] — 2026-12-31
