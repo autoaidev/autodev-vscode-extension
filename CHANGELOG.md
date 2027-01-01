@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [Unreleased]
+
+### Changed
+- **Claude model menu.** Claude Code now offers Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 (1M context), then Opus 5, Opus 4.8, Sonnet 5, and Haiku 4.5 (200K). A model id already saved in settings stays selected. The Copilot menu is unchanged.
+
 ## [1.0.409] — 2026-12-31
 
 ### Changed
