@@ -20,6 +20,7 @@ import { ProviderId, ProviderConfig, PROVIDERS } from 'autodev-cli/providers';
 import { LoopState } from 'autodev-cli/taskLoop';
 import { taskLoopRunner } from 'autodev-cli/taskLoop';
 import { loadSettings, saveSettings, AutodevSettings, getBuiltinProfiles } from './settings';
+import { claudeModelOptions } from './claudeModels';
 import { cancelOAuthSignIn, clearMemoryOAuthSecret, disconnectOffice, disconnectSyntheticMem, injectMemoryTokenFromSecret, protectCredentialCopies } from './oauthConnect';
 import {
   classifyLoopLog,
@@ -1536,6 +1537,8 @@ export class TodoViewProvider implements vscode.WebviewViewProvider {
       claudeActivity: this._claudeActivity,
       // The office key and invite URL stay in the extension: masked, plus "is set" flags.
       settings: maskSettingsForWebview(settings),
+      // Includes a row for a saved id that is no longer in the current family.
+      claudeModelOptions: claudeModelOptions(settings.claudeModel),
       secretsSet: settingsSecretFlags(settings),
       sessionId,
       sessionName: (root && sessionId) ? (getSessionName(root, sessionId) ?? null) : null,
@@ -1920,17 +1923,29 @@ function renderProviders(){
   var isClaude=state.selectedProvider==='claude-cli'||state.selectedProvider==='claude-tui';
   if(claudeModelRow) claudeModelRow.style.display=isClaude?'flex':'none';
   if(isClaude&&claudeModelSel){
-    var CLAUDE_MODELS=[
-      {v:'',l:'Default'},
-      {v:'best',l:'Best'},
-      {v:'sonnet',l:'Sonnet'},
-      {v:'sonnet-1m',l:'Sonnet [1M]'},
-      {v:'opus',l:'Opus'},
-      {v:'opus-1m',l:'Opus [1M]'},
-      {v:'haiku',l:'Haiku'},
-    ];
-    var curClaude=(state.settings&&state.settings.claudeModel)||'';
-    claudeModelSel.innerHTML=CLAUDE_MODELS.map(function(m){return '<option value="'+m.v+'"'+(m.v===curClaude?' selected':'')+'>'+m.l+'</option>';}).join('');
+    // Rows come from the extension host (src/claudeModels.ts), including a
+    // saved legacy id. Build options with DOM APIs: the saved id is user data.
+    var claudeOpts=Array.isArray(state.claudeModelOptions)?state.claudeModelOptions:[];
+    if(!claudeOpts.length){ claudeOpts=[{id:'',label:'Default'}]; }
+    var curClaude=(state.settings&&typeof state.settings.claudeModel==='string')?state.settings.claudeModel:'';
+    claudeModelSel.replaceChildren();
+    var sawCur=curClaude==='';
+    for(var ci=0;ci<claudeOpts.length;ci++){
+      var cm=claudeOpts[ci];
+      if(!cm||typeof cm.id!=='string'){ continue; }
+      var copt=document.createElement('option');
+      copt.value=cm.id;
+      copt.textContent=typeof cm.label==='string'?cm.label:cm.id;
+      if(cm.id===curClaude){ copt.selected=true; sawCur=true; }
+      claudeModelSel.appendChild(copt);
+    }
+    if(!sawCur){
+      var savedOpt=document.createElement('option');
+      savedOpt.value=curClaude;
+      savedOpt.textContent=curClaude+' (saved)';
+      savedOpt.selected=true;
+      claudeModelSel.appendChild(savedOpt);
+    }
     claudeModelSel.onchange=function(){
       vscode.postMessage({command:'saveSettings',settings:Object.assign({},state.settings||{},{claudeModel:claudeModelSel.value})});
     };
@@ -1987,6 +2002,9 @@ function renderProviders(){
     };
   }
   if(isCopilot&&modelSel){
+    // Copilot CLI ids are GitHub's spelling (dots: claude-opus-4.7), not
+    // Claude Code ids (hyphens: claude-opus-4-8). Left as-is: the current
+    // Copilot id list was not verified for this change.
     var MODELS=[
       {v:'',l:'Default model'},
       {v:'claude-haiku-4.5',l:'Claude Haiku 4.5'},

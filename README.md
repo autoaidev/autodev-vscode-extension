@@ -371,9 +371,11 @@ Stored in `.autodev/settings.json` (auto-added to `.gitignore`). The legacy `.vs
 |---|---|---|
 | `provider` | `claude-cli` | Active provider mode (see [AI Providers](#ai-providers)) |
 | `fallbackProvider` / `fallbackProviderEnabled` | `opencode-cli` / `false` | Provider to fall back to when the primary is unavailable |
-| `claudeModel` / `grokModel` / `copilotModel` / `opencodeModel` | _(empty)_ | Per-provider model override |
+| `claudeModel` / `grokModel` / `copilotModel` / `opencodeModel` | _(empty)_ | Per-provider model override. Empty `claudeModel` leaves the choice to Claude Code |
 | `autoStartLoop` | `false` | Start the loop automatically on activation. Ignored when `mcpOnly` is true |
 | `mcpOnly` | `false` | Set by `autodev connect --mcp-only`. The folder stays connected through MCP and the extension does not auto-start a loop. Start loop asks before running a second agent next to your session |
+
+The Claude menu offers `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5` (1M context), then `claude-opus-5`, `claude-opus-4-8`, `claude-sonnet-5` (1M), and `claude-haiku-4-5` (200K). A previously saved id stays selected and is still sent.
 
 ### Loop
 
