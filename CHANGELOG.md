@@ -2,6 +2,11 @@
 
 All notable changes to AutoAIDev are documented here.
 
+## [1.0.411] — 2027-01-01
+
+### Changed
+- **Bundles the AutoDev CLI 1.10.33 shared core.** When the office sends the same skills again on reconnect, the agent no longer rewrites them or reloads the provider, and it reports its skill version on connect so an office that supports it can answer with a short "unchanged" note instead of resending every skill.
+
 ## [1.0.410] — 2027-01-01
 
 ### Changed
