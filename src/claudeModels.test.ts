@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CLAUDE_MODEL_OPTIONS, claudeModelOptions } from './claudeModels.ts';
 import { planSettingsSave } from './secretMasking.ts';
+import { loadSettingsForRoot } from 'autodev-cli/core/settingsLoader';
 
 const dir = dirname(fileURLToPath(import.meta.url));
 
@@ -36,6 +38,36 @@ test('Claude menu lists the current family, then models that are still served', 
   );
 });
 
+test('every Claude row names its context window: 1M except Haiku 4.5 (200K)', () => {
+  const labels = new Map(CLAUDE_MODEL_OPTIONS.map((option) => [option.id, option.label]));
+  assert.equal(labels.get('claude-opus-5'), 'Opus 5 (1M)');
+  assert.equal(labels.get('claude-opus-4-8'), 'Opus 4.8 (1M)');
+  assert.equal(labels.get('claude-sonnet-5'), 'Sonnet 5 (1M)');
+  for (const option of CLAUDE_MODEL_OPTIONS) {
+    if (option.id === '') {continue;}
+    const expected = option.id === 'claude-haiku-4-5' ? '(200K)' : '(1M)';
+    assert.ok(option.label.endsWith(` ${expected}`), `${option.id} label "${option.label}" should end with ${expected}`);
+  }
+});
+
+test('ids are exact Claude Code ids: hyphenated, no date suffix, no dots', () => {
+  for (const option of CLAUDE_MODEL_OPTIONS) {
+    if (option.id === '') {continue;}
+    assert.match(option.id, /^claude-(fable|opus|sonnet|haiku)-\d+(-\d)?$/, option.id);
+    assert.equal(/-\d{8}$/.test(option.id), false, `${option.id} has a date suffix`);
+  }
+});
+
+test('README and CHANGELOG state the same context windows as the menu', () => {
+  const readme = readFileSync(join(dir, '..', 'README.md'), 'utf8');
+  const changelog = readFileSync(join(dir, '..', 'CHANGELOG.md'), 'utf8');
+  const readmeLine = readme.split('\n').find((line) => line.startsWith('The Claude menu offers')) ?? '';
+  assert.ok(readmeLine.includes('`claude-sonnet-5` (1M), and `claude-haiku-4-5` (200K)'), readmeLine);
+  for (const id of [...CURRENT, ...STILL_SERVED]) {assert.ok(readmeLine.includes(`\`${id}\``), `README lists ${id}`);}
+  const entry = changelog.split('\n').find((line) => line.includes('**Claude model menu.**')) ?? '';
+  assert.ok(entry.includes('Opus 5, Opus 4.8, Sonnet 5 (1M), and Haiku 4.5 (200K)'), entry);
+});
+
 test('a saved legacy Claude id stays selectable and is not rewritten', () => {
   for (const saved of ['opus', 'sonnet', 'sonnet-1m', 'opus-1m', 'haiku', 'best', 'claude-opus-4-6']) {
     const options = claudeModelOptions(saved);
@@ -46,12 +78,30 @@ test('a saved legacy Claude id stays selectable and is not rewritten', () => {
   }
 });
 
+test('a settings file with a legacy claudeModel still loads unchanged', () => {
+  for (const saved of ['opus', 'sonnet-1m', 'best', 'claude-opus-4-6', 'claude-sonnet-4-6']) {
+    const root = mkdtempSync(join(tmpdir(), 'claude-model-'));
+    try {
+      mkdirSync(join(root, '.autodev'), { recursive: true });
+      writeFileSync(join(root, '.autodev', 'settings.json'), JSON.stringify({ provider: 'claude-cli', claudeModel: saved }));
+      const settings = loadSettingsForRoot(root);
+      assert.equal(settings.claudeModel, saved);
+      assert.equal(claudeModelOptions(settings.claudeModel).at(-1)?.id, saved);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('a settings-form save keeps a legacy claudeModel', () => {
   const saved = { claudeModel: 'opus', loopInterval: 30, copilotModel: 'claude-opus-4.7' };
   const posted = { loopInterval: 45, copilotModel: 'claude-opus-4.7' };
   const { next } = planSettingsSave(saved, posted, { fromForm: true });
   assert.equal(next.claudeModel, 'opus');
   assert.equal(next.copilotModel, 'claude-opus-4.7');
+  // A quick toggle resends the whole settings object, legacy id included.
+  const toggled = planSettingsSave(saved, { ...saved, loopInterval: 60 }, { fromForm: false }).next;
+  assert.equal(toggled.claudeModel, 'opus');
 });
 
 test('a current id or an empty override does not add a duplicate row', () => {
